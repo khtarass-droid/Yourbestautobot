@@ -1275,6 +1275,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("initdb", initdb))
+           app.add_handler(CommandHandler("updatepin", updatepin))
 
     app.add_handler(CallbackQueryHandler(prep_callback, pattern=r"^prep:(add|sale):[0-9]+$"))
 
@@ -1303,6 +1304,23 @@ def main():
     app.run_polling(
         allowed_updates=Update.ALL_TYPES
     )
+
+async def updatepin(update, context):
+    if update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
+        return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🚙 Готуємо до продажу", url="https://t.me/yourbestauto_prepare"),
+        InlineKeyboardButton("🤝 Продані авто", url="https://t.me/YourBestAuto_SoldCars")
+    ]])
+    try:
+        await context.bot.edit_message_reply_markup(
+            chat_id="@yourbestauto1",
+            message_id=401,
+            reply_markup=keyboard
+        )
+        await update.message.reply_text("✅ Кнопки оновлено.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Помилка: {e}")
 
 
 if __name__ == "__main__":
