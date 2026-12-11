@@ -1313,9 +1313,10 @@ async def updatepin(update, context):
         InlineKeyboardButton("🤝 Продані авто", url="https://t.me/YourBestAuto_SoldCars")
     ]])
     try:
-        await context.bot.edit_message_reply_markup(
+        await await context.bot.edit_message_text(
             chat_id="@yourbestauto1",
             message_id=401,
+            text="🚘 Автомобілі в підготовці та продані",
             reply_markup=keyboard
         )
         await update.message.reply_text("✅ Кнопки оновлено.")
