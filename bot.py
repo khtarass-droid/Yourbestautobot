@@ -1275,7 +1275,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("initdb", initdb))
-           app.add_handler(CommandHandler("updatepin", updatepin))
+    app.add_handler(CommandHandler("updatepin", updatepin))
 
     app.add_handler(CallbackQueryHandler(prep_callback, pattern=r"^prep:(add|sale):[0-9]+$"))
 
