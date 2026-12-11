@@ -1,4 +1,6 @@
 import os
+import json
+from io import BytesIO
 import re
 import html
 import asyncio
@@ -14,12 +16,15 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputMediaDocument,
+    InputFile,
     InputMediaVideo,
 )
 
 from telegram.ext import (
     Application,
     CommandHandler,
+    CallbackQueryHandler,
     MessageHandler,
     ContextTypes,
     filters,
@@ -75,6 +80,54 @@ TIKTOK_URL = "https://www.tiktok.com/@yourbestauto"
 HISTORY_BUTTON_TEXT = "📸 ФОТО ТА ВІДЕО АВТОМОБІЛЯ"
 
 MAX_MEDIA = 80
+PREP_CHANNEL_ID = os.getenv("PREP_CHANNEL_ID", "")
+DB_CHANNEL_ID = int(os.getenv("DB_CHANNEL_ID", "0"))
+ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+DB_MARKER = "YourBestAuto_DB:v1 — не видаляти і не відкріплювати"
+
+async def load_preps(bot):
+    if not DB_CHANNEL_ID:
+        raise RuntimeError("Налаштуй DB_CHANNEL_ID у Render.")
+    chat = await bot.get_chat(DB_CHANNEL_ID)
+    pinned = chat.pinned_message
+    if pinned is None:
+        raise RuntimeError("База не ініціалізована або відкріплена. Використай /initdb лише для нової порожньої бази.")
+    if pinned.caption != DB_MARKER or not pinned.document:
+        raise RuntimeError("Неправильне закріплене повідомлення бази. Не перезаписую дані.")
+    file = await bot.get_file(pinned.document.file_id)
+    data = json.loads(bytes(await file.download_as_bytearray()).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Некоректна база даних.")
+    return data
+
+async def save_preps(bot, data):
+    chat = await bot.get_chat(DB_CHANNEL_ID)
+    pinned = chat.pinned_message
+    if not pinned or pinned.caption != DB_MARKER or not pinned.document:
+        raise RuntimeError("База недоступна; збереження скасовано.")
+    payload = BytesIO(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    await bot.edit_message_media(chat_id=DB_CHANNEL_ID, message_id=pinned.message_id,
+        media=InputMediaDocument(media=InputFile(payload, filename="preparation.json"), caption=DB_MARKER))
+
+async def initdb(update, context):
+    if not update.effective_user or update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
+        return
+    try:
+        chat = await context.bot.get_chat(DB_CHANNEL_ID)
+        if chat.pinned_message:
+            await load_preps(context.bot)
+            await update.message.reply_text("✅ База вже існує. Дані не змінено.")
+            return
+        if context.args != ["NEW"]:
+            await update.message.reply_text("Для першого запуску порожньої бази: /initdb NEW. Якщо база вже існувала, спочатку віднови її закріплення.")
+            return
+        msg = await context.bot.send_document(DB_CHANNEL_ID, InputFile(BytesIO(b"{}"), filename="preparation.json"), caption=DB_MARKER)
+        await context.bot.pin_chat_message(DB_CHANNEL_ID, msg.message_id, disable_notification=True)
+        await load_preps(context.bot)
+        await update.message.reply_text("✅ База створена та перевірена.")
+    except Exception as e:
+        log.exception("Database initialization failed")
+        await update.message.reply_text(f"❌ Помилка бази: {e}")
 
 
 # =========================================================
@@ -160,7 +213,9 @@ def run_web_server():
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
-        ["🚘 Нове оголошення"]
+        ["🚘 Нове оголошення"],
+        ["🚧 Нове авто у підготовці"],
+        ["📋 Авто у підготовці"]
     ],
     resize_keyboard=True
 )
@@ -471,6 +526,10 @@ async def text_handler(
         update.effective_user.id
     )
 
+    if not ADMIN_IDS or user_id not in ADMIN_IDS:
+        await update.message.reply_text("Доступ обмежено. Налаштуй ADMIN_IDS.")
+        return
+
     text = (
         update.message.text
         or ""
@@ -479,6 +538,29 @@ async def text_handler(
     # -----------------------------------------------------
     # НОВЕ ОГОЛОШЕННЯ
     # -----------------------------------------------------
+
+    if text == "🚧 Нове авто у підготовці":
+        if not PREP_CHANNEL_ID:
+            await update.message.reply_text("Налаштуй PREP_CHANNEL_ID у Render.")
+            return
+        new_session(user_id)
+        sessions[user_id]["mode"] = "prep"
+        await update.message.reply_text("Надішли головне фото/відео з назвою авто та описом підготовки, потім додаткові матеріали. Натисни «🚀 Опублікувати».", reply_markup=CREATE_KEYBOARD)
+        return
+
+    if text == "📋 Авто у підготовці":
+        try:
+            data = await load_preps(context.bot)
+        except Exception as e:
+            await update.message.reply_text(f"❌ Помилка бази: {e}")
+            return
+        active = [(k, v) for k, v in data.items() if not v.get("sold_post")]
+        if not active:
+            await update.message.reply_text("Немає авто у підготовці.")
+            return
+        for k, v in active:
+            await update.message.reply_text(f"{v['name']} — №{k}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Додати матеріали", callback_data=f"prep:add:{k}")], [InlineKeyboardButton("✅ Виставити на продаж", callback_data=f"prep:sale:{k}")]]))
+        return
 
     if text == "🚘 Нове оголошення":
 
@@ -549,7 +631,7 @@ async def text_handler(
 
             return
 
-        if not session["caption"]:
+        if not session["caption"] and session.get("mode") != "add":
 
             await update.message.reply_text(
                 "До головного фото або відео "
@@ -565,10 +647,12 @@ async def text_handler(
 
         try:
 
-            result = await publish_post(
-                context,
-                session
-            )
+            if session.get("mode") in ("prep", "add", "sale"):
+                result = await publish_preparation(context, session)
+                cancel_session(user_id)
+                await update.message.reply_text(result, reply_markup=MAIN_KEYBOARD)
+                return
+            result = await publish_post(context, session)
 
             cancel_session(
                 user_id
@@ -657,6 +741,9 @@ async def media_handler(
         update.effective_user.id
     )
 
+    if user_id not in ADMIN_IDS:
+        return
+
     session = sessions.get(
         user_id
     )
@@ -726,7 +813,7 @@ async def media_handler(
             or ""
         )
 
-        if not caption.strip():
+        if not caption.strip() and session.get("mode") != "add":
 
             await update.message.reply_text(
                 "⚠️ До головного фото "
@@ -989,12 +1076,7 @@ async def publish_post(
     # 1. СТВОРЮЄМО ГІЛКУ
     # -----------------------------------------------------
 
-    topic_info = (
-        await create_history_topic(
-            context,
-            user_caption
-        )
-    )
+    topic_info = session.get("existing_topic") or await create_history_topic(context, user_caption)
 
     topic_id = (
         topic_info["topic_id"]
@@ -1078,6 +1160,62 @@ async def publish_post(
     }
 
 
+async def prep_callback(update, context):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS or q.message.chat.type != "private":
+        await q.answer("Доступ обмежено", show_alert=True)
+        return
+    _, mode, key = q.data.split(":")
+    try:
+        item = (await load_preps(context.bot)).get(key)
+    except Exception:
+        log.exception("Database read failed")
+        await q.answer("База недоступна", show_alert=True)
+        return
+    if not item or item.get("sold_post"):
+        await q.answer("Авто вже не у підготовці", show_alert=True)
+        return
+    await q.answer()
+    new_session(q.from_user.id)
+    sessions[q.from_user.id].update(mode=mode, prep_key=key)
+    prompt = ("Надішли нове головне фото/відео з повним текстом продажу, потім додаткові матеріали." if mode == "sale" else "Надішли додаткові фото/відео підготовки.")
+    await q.message.reply_text(prompt + " Потім натисни «🚀 Опублікувати».", reply_markup=CREATE_KEYBOARD)
+
+
+async def publish_preparation(context, session):
+    data = await load_preps(context.bot)
+    mode = session["mode"]
+    if mode == "prep":
+        if len("🚧 АВТО У ПІДГОТОВЦІ\n\n" + session["caption"]) > 1024:
+            raise RuntimeError("Скороти опис до 1024 символів разом із заголовком.")
+        topic = await create_history_topic(context, session["caption"])
+        await upload_media_to_topic(context, topic["topic_id"], session["media"])
+        kind, file_id = session["media"][0]
+        send = context.bot.send_photo if kind == "photo" else context.bot.send_video
+        post = await send(chat_id=PREP_CHANNEL_ID, **{kind: file_id}, caption="🚧 АВТО У ПІДГОТОВЦІ\n\n" + session["caption"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(HISTORY_BUTTON_TEXT, url=topic["history_url"])]]))
+        key = str(topic["topic_id"])
+        data[key] = {"name": topic["topic_name"], "topic": topic, "prep_chat": post.chat_id, "prep_message": post.message_id}
+        await save_preps(context.bot, data)
+        return "✅ Авто опубліковано в каналі підготовки. Історія створена."
+    key = session["prep_key"]
+    item = data.get(key)
+    if not item or item.get("sold_post"):
+        raise RuntimeError("Авто вже не у підготовці.")
+    if mode == "add":
+        await upload_media_to_topic(context, item["topic"]["topic_id"], session["media"])
+        return "✅ Матеріали додано до наявної історії авто."
+    session["existing_topic"] = item["topic"]
+    result = await publish_post(context, session)
+    item["sold_post"] = result["channel_message_id"]
+    await save_preps(context.bot, data)
+    try:
+        await context.bot.delete_message(chat_id=item["prep_chat"], message_id=item["prep_message"])
+    except Exception:
+        log.exception("Could not remove preparation post")
+        return "✅ Авто виставлено на продаж. Старий допис у підготовці потрібно видалити вручну."
+    return "✅ Авто виставлено на продаж із новим головним відео/фото. Історію збережено, старий допис видалено."
+
+
 # =========================================================
 # MAIN
 # =========================================================
@@ -1134,6 +1272,10 @@ def main():
             chatid
         )
     )
+
+    app.add_handler(CommandHandler("initdb", initdb))
+
+    app.add_handler(CallbackQueryHandler(prep_callback, pattern=r"^prep:(add|sale):[0-9]+$"))
 
     app.add_handler(
         MessageHandler(
