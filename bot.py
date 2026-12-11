@@ -107,7 +107,8 @@ async def save_preps(bot, data):
         raise RuntimeError("База недоступна; збереження скасовано.")
     payload = BytesIO(json.dumps(data, ensure_ascii=False).encode("utf-8"))
     await bot.edit_message_media(chat_id=DB_CHANNEL_ID, message_id=pinned.message_id,
-        media=InputMediaDocument(media=InputFile(payload, filename="preparation.json"), caption=DB_MARKER))
+        media=InputMediaDocument(media=InputFile(payload, filename="preparation.json" , attach=True),
+caption=DB_MARKER))
 
 async def initdb(update, context):
     if not update.effective_user or update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
