@@ -20,6 +20,7 @@ from telegram import (
     InputFile,
     InputMediaVideo,
 )
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 from telegram.ext import (
     Application,
@@ -109,6 +110,45 @@ async def save_preps(bot, data):
     await bot.edit_message_media(chat_id=DB_CHANNEL_ID, message_id=pinned.message_id,
         media=InputMediaDocument(media=InputFile(payload, filename="preparation.json" , attach=True),
 caption=DB_MARKER))
+
+def telegram_post_url(chat_id, message_id):
+    if not message_id:
+        return None
+    chat_id = str(chat_id)
+    if chat_id.startswith("@"):
+        return f"https://t.me/{chat_id[1:]}/{message_id}"
+    if chat_id.startswith("-100") and chat_id[4:].isdigit():
+        return f"https://t.me/c/{chat_id[4:]}/{message_id}"
+    return None
+
+
+async def reply_with_prep_card(message, bot, key, item):
+    title = f"{item['name']} — №{key}"
+    rows = [
+        [InlineKeyboardButton("➕ Додати матеріали", callback_data=f"prep:add:{key}")],
+        [InlineKeyboardButton("✅ Виставити на продаж", callback_data=f"prep:sale:{key}")],
+    ]
+    history_url = item.get("topic", {}).get("history_url")
+    prep_chat, prep_message = item.get("prep_chat"), item.get("prep_message")
+    if history_url:
+        rows.insert(0, [InlineKeyboardButton("📸 Фото та відео", url=history_url)])
+    if prep_chat and prep_message:
+        try:
+            await bot.copy_message(
+                chat_id=message.chat_id,
+                from_chat_id=prep_chat,
+                message_id=prep_message,
+                caption=title,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+        except TelegramError:
+            log.warning("Could not copy preparation preview for %s", key, exc_info=True)
+    prep_url = telegram_post_url(prep_chat, prep_message)
+    if prep_url:
+        rows.insert(0, [InlineKeyboardButton("🔎 Відкрити допис", url=prep_url)])
+    await message.reply_text(title, reply_markup=InlineKeyboardMarkup(rows))
+
 
 async def initdb(update, context):
     if not update.effective_user or update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
@@ -560,7 +600,7 @@ async def text_handler(
             await update.message.reply_text("Немає авто у підготовці.")
             return
         for k, v in active:
-            await update.message.reply_text(f"{v['name']} — №{k}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Додати матеріали", callback_data=f"prep:add:{k}")], [InlineKeyboardButton("✅ Виставити на продаж", callback_data=f"prep:sale:{k}")]]))
+            await reply_with_prep_card(update.message, context.bot, k, v)
         return
 
     if text == "🚘 Нове оголошення":
@@ -1156,6 +1196,7 @@ async def publish_post(
         "channel_message_id": (
             posted.message_id
         ),
+        "channel_url": posted.link or telegram_post_url(CHANNEL_ID, posted.message_id),
         "topic_id": topic_id,
         "history_url": history_url,
     }
@@ -1180,7 +1221,10 @@ async def prep_callback(update, context):
     new_session(q.from_user.id)
     sessions[q.from_user.id].update(mode=mode, prep_key=key)
     prompt = ("Надішли нове головне фото/відео з повним текстом продажу, потім додаткові матеріали." if mode == "sale" else "Надішли додаткові фото/відео підготовки.")
-    await q.message.reply_text(prompt + " Потім натисни «🚀 Опублікувати».", reply_markup=CREATE_KEYBOARD)
+    await q.message.reply_text(
+        f"{item['name']} — №{key}\n\n{prompt} Потім натисни «🚀 Опублікувати».",
+        reply_markup=CREATE_KEYBOARD,
+    )
 
 
 async def publish_preparation(context, session):
@@ -1211,10 +1255,29 @@ async def publish_preparation(context, session):
     await save_preps(context.bot, data)
     try:
         await context.bot.delete_message(chat_id=item["prep_chat"], message_id=item["prep_message"])
-    except Exception:
-        log.exception("Could not remove preparation post")
-        return "✅ Авто виставлено на продаж. Старий допис у підготовці потрібно видалити вручну."
-    return "✅ Авто виставлено на продаж із новим головним відео/фото. Історію збережено, старий допис видалено."
+    except (BadRequest, Forbidden) as error:
+        if isinstance(error, BadRequest) and "message to delete not found" in str(error).lower():
+            return "✅ Авто виставлено на продаж. Старого допису вже немає, історію збережено."
+        log.warning("Could not remove preparation post: %s", error)
+        rows = []
+        if result["channel_url"]:
+            rows.append([InlineKeyboardButton("🚘 Оголошення про продаж", url=result["channel_url"])])
+        rows.append([InlineKeyboardButton(HISTORY_BUTTON_TEXT, url=item["topic"]["history_url"])])
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=item["prep_chat"],
+                message_id=item["prep_message"],
+                caption=f"✅ ВЖЕ У ПРОДАЖУ\n\n{item['name']}",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return "✅ Авто виставлено на продаж. Старий допис позначено «Вже у продажу», історію збережено."
+        except TelegramError:
+            log.exception("Could not update preparation post")
+    except TelegramError:
+        log.exception("Could not verify removal of preparation post")
+    else:
+        return "✅ Авто виставлено на продаж із новим головним відео/фото. Історію збережено, старий допис видалено."
+    return "✅ Авто виставлено на продаж. Перевір старий допис у каналі підготовки: бот не зміг підтвердити його видалення або оновлення."
 
 
 # =========================================================
