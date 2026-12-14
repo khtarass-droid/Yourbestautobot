@@ -1371,16 +1371,23 @@ def main():
 async def updatepin(update, context):
     if update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
         return
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("🚙 Готуємо до продажу", url="https://t.me/yourbestauto_prepare"),
-        InlineKeyboardButton("🤝 Продані авто", url="https://t.me/YourBestAuto_SoldCars")
-    ]])
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🚙 Готуємо до продажу",
+            url="https://t.me/yourbestauto_prepare",
+            api_kwargs={"style": "primary"},
+        )],
+        [InlineKeyboardButton(
+            "🤝 Продані автомобілі",
+            url="https://t.me/YourBestAuto_SoldCars",
+            api_kwargs={"style": "success"},
+        )],
+    ])
     try:
-        await context.bot.edit_message_text(
+        await context.bot.edit_message_reply_markup(
             chat_id="@yourbestauto1",
             message_id=401,
-            text="🚘 Автомобілі в підготовці та продані",
-            reply_markup=keyboard
+            reply_markup=keyboard,
         )
         await update.message.reply_text("✅ Кнопки оновлено.")
     except Exception as e:
