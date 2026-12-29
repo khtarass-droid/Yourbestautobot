@@ -7,7 +7,6 @@ import logging
 import threading
 
 from io import BytesIO
-from collections import Counter
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from dotenv import load_dotenv
@@ -32,6 +31,7 @@ from telegram.ext import (
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
+    ContextTypes,
     filters,
 )
 
@@ -39,7 +39,7 @@ load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -51,27 +51,32 @@ log = logging.getLogger("YourBestAuto")
 # НАЛАШТУВАННЯ
 # =========================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
 CHANNEL_ID = os.getenv(
     "CHANNEL_ID",
-    "@yourbestauto1",
+    "@yourbestauto1"
+)
+
+PREP_CHANNEL_ID = os.getenv(
+    "PREP_CHANNEL_ID",
+    "@yourbestauto_prepare"
+)
+
+SOLD_CHANNEL_ID = os.getenv(
+    "SOLD_CHANNEL_ID",
+    "@YourBestAuto_SoldCars"
 )
 
 HISTORY_CHAT_ID = os.getenv(
     "HISTORY_CHAT_ID",
-    "@YourBestAuto_history",
+    "@YourBestAuto_history"
 )
 
 HISTORY_USERNAME = os.getenv(
     "HISTORY_USERNAME",
-    "YourBestAuto_history",
+    "YourBestAuto_history"
 ).lstrip("@")
-
-PREP_CHANNEL_ID = os.getenv(
-    "PREP_CHANNEL_ID",
-    "@yourbestauto_prepare",
-)
 
 DB_CHANNEL_ID = int(
     os.getenv("DB_CHANNEL_ID", "0")
@@ -116,14 +121,11 @@ CONTACT_BUTTON_TEXT = "💬 НАПИСАТИ НАМ"
 
 MAX_MEDIA = 80
 
-SALE_SCAN_LIMIT = 434
-PREP_SCAN_LIMIT = 13
-
 sessions = {}
 
 
 # =========================================================
-# КЛАВІАТУРА
+# ГОЛОВНЕ МЕНЮ
 # =========================================================
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
@@ -131,6 +133,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         ["🚘 Нове оголошення"],
         ["🚧 Нове авто у підготовці"],
         ["📋 Авто у підготовці"],
+        ["✅ Перенести у продані"],
     ],
     resize_keyboard=True,
 )
@@ -145,35 +148,35 @@ CREATE_KEYBOARD = ReplyKeyboardMarkup(
 
 
 # =========================================================
-# АДМІНІСТРАТОР
+# СЕРВЕР RENDER
 # =========================================================
 
-def is_admin(update):
-    return bool(
-        update.effective_user
-        and update.effective_chat
-        and update.effective_chat.type == "private"
-        and update.effective_user.id in ADMIN_IDS
-    )
+class HealthHandler(BaseHTTPRequestHandler):
 
-
-def inbox_admin():
-    if INBOX_ADMIN_ID:
-        recipient = int(INBOX_ADMIN_ID)
-
-        if recipient in ADMIN_IDS:
-            return recipient
-
-        raise RuntimeError(
-            "Перевір INBOX_ADMIN_ID."
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header(
+            "Content-type",
+            "text/plain"
+        )
+        self.end_headers()
+        self.wfile.write(
+            b"Your Best Auto Bot is running"
         )
 
-    if len(ADMIN_IDS) == 1:
-        return next(iter(ADMIN_IDS))
+    def log_message(self, format, *args):
+        return
 
-    raise RuntimeError(
-        "Налаштуй INBOX_ADMIN_ID у Render."
+
+def run_web_server():
+    port = int(os.environ.get("PORT", 10000))
+
+    server = HTTPServer(
+        ("0.0.0.0", port),
+        HealthHandler,
     )
+
+    server.serve_forever()
 
 
 # =========================================================
@@ -181,23 +184,27 @@ def inbox_admin():
 # =========================================================
 
 async def load_preps(bot):
+
     if not DB_CHANNEL_ID:
         raise RuntimeError(
-            "Перевір DB_CHANNEL_ID."
+            "Налаштуй DB_CHANNEL_ID у Render."
         )
 
     chat = await bot.get_chat(DB_CHANNEL_ID)
-
     pinned = chat.pinned_message
 
     if not pinned:
         raise RuntimeError(
-            "База не закріплена."
+            "Не знайдено закріплену базу даних."
         )
 
-    if pinned.caption != DB_MARKER or not pinned.document:
+    if (
+        pinned.caption != DB_MARKER
+        or not pinned.document
+    ):
         raise RuntimeError(
-            "Неправильне повідомлення бази."
+            "Неправильне повідомлення бази. "
+            "Дані не перезаписано."
         )
 
     file = await bot.get_file(
@@ -212,25 +219,24 @@ async def load_preps(bot):
 
     if not isinstance(data, dict):
         raise RuntimeError(
-            "Помилка структури бази."
+            "Некоректна база даних."
         )
 
     return data
 
 
 async def save_preps(bot, data):
-    chat = await bot.get_chat(DB_CHANNEL_ID)
 
+    chat = await bot.get_chat(DB_CHANNEL_ID)
     pinned = chat.pinned_message
 
-    if not pinned or not pinned.document:
+    if (
+        not pinned
+        or pinned.caption != DB_MARKER
+        or not pinned.document
+    ):
         raise RuntimeError(
             "База недоступна."
-        )
-
-    if pinned.caption != DB_MARKER:
-        raise RuntimeError(
-            "Збереження скасовано."
         )
 
     payload = BytesIO(
@@ -251,23 +257,32 @@ async def save_preps(bot, data):
             ),
             caption=DB_MARKER,
         ),
-        read_timeout=30,
-        write_timeout=30,
-        connect_timeout=30,
     )
 
 
+def listing_records(data):
+    return data.setdefault("_listings", {})
+
+
+def customer_records(data):
+    return data.setdefault("_customers", {})
+
+
 async def initdb(update, context):
-    if not is_admin(update):
+
+    if (
+        update.effective_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
         return
 
-    bot = context.bot
-
     try:
-        chat = await bot.get_chat(DB_CHANNEL_ID)
+        chat = await context.bot.get_chat(
+            DB_CHANNEL_ID
+        )
 
         if chat.pinned_message:
-            await load_preps(bot)
+            await load_preps(context.bot)
 
             await update.message.reply_text(
                 "✅ База вже існує. Дані збережено."
@@ -276,236 +291,184 @@ async def initdb(update, context):
 
         if context.args != ["NEW"]:
             await update.message.reply_text(
-                "Для нової порожньої бази /initdb NEW"
+                "Для створення нової порожньої бази "
+                "використай /initdb NEW.\n\n"
+                "Якщо база вже існувала, віднови "
+                "її закріплення."
             )
             return
 
-        msg = await bot.send_document(
-            DB_CHANNEL_ID,
-            InputFile(
+        msg = await context.bot.send_document(
+            chat_id=DB_CHANNEL_ID,
+            document=InputFile(
                 BytesIO(b"{}"),
                 filename="preparation.json",
             ),
             caption=DB_MARKER,
         )
 
-        await bot.pin_chat_message(
-            DB_CHANNEL_ID,
-            msg.message_id,
+        await context.bot.pin_chat_message(
+            chat_id=DB_CHANNEL_ID,
+            message_id=msg.message_id,
             disable_notification=True,
         )
 
-        await load_preps(bot)
+        await load_preps(context.bot)
 
         await update.message.reply_text(
             "✅ База створена."
         )
 
     except Exception as e:
-        log.exception("Database error")
-
         await update.message.reply_text(
-            f"❌ {e}"
+            f"❌ Помилка бази: {e}"
         )
 
 
 # =========================================================
-# WEB SERVER RENDER
+# ДОПОМІЖНІ ФУНКЦІЇ
 # =========================================================
 
-class HealthHandler(BaseHTTPRequestHandler):
+def new_session(user_id, mode="new"):
 
-    def do_GET(self):
-        self.send_response(200)
+    sessions[user_id] = {
+        "mode": mode,
+        "media": [],
+        "caption": "",
+    }
 
-        self.send_header(
-            "Content-type",
-            "text/plain",
+
+def cancel_session(user_id):
+    sessions.pop(user_id, None)
+
+
+def telegram_post_url(chat_id, message_id):
+
+    if not chat_id or not message_id:
+        return None
+
+    chat_id = str(chat_id)
+
+    if chat_id.startswith("@"):
+        return (
+            f"https://t.me/{chat_id[1:]}/{message_id}"
         )
 
-        self.end_headers()
-
-        self.wfile.write(
-            b"Your Best Auto Bot is running"
+    if chat_id.startswith("-100"):
+        return (
+            f"https://t.me/c/{chat_id[4:]}/{message_id}"
         )
 
-    def log_message(self, format, *args):
-        return
+    return None
 
 
-def run_web_server():
-    port = int(
-        os.getenv("PORT", "10000")
+def inbox_admin():
+
+    if INBOX_ADMIN_ID:
+        recipient = int(INBOX_ADMIN_ID)
+
+        if recipient not in ADMIN_IDS:
+            raise RuntimeError(
+                "INBOX_ADMIN_ID має бути серед ADMIN_IDS."
+            )
+
+        return recipient
+
+    if len(ADMIN_IDS) == 1:
+        return next(iter(ADMIN_IDS))
+
+    raise RuntimeError(
+        "Налаштуй INBOX_ADMIN_ID."
     )
 
-    server = HTTPServer(
-        ("0.0.0.0", port),
-        HealthHandler,
+
+def make_topic_name(caption):
+
+    clean = re.sub(
+        r"<[^>]+>",
+        "",
+        caption or "",
     )
 
-    server.serve_forever()
+    clean = html.unescape(clean)
+
+    lines = [
+        line.strip()
+        for line in clean.splitlines()
+        if line.strip()
+    ]
+
+    name = lines[0] if lines else "Автомобіль"
+
+    return re.sub(
+        r"\s+",
+        " ",
+        name,
+    ).strip()[:120]
 
 
 # =========================================================
-# ФОРМАТУВАННЯ ОГОЛОШЕНЬ
+# ФОРМАТУВАННЯ ОГОЛОШЕННЯ
 # =========================================================
 
-def format_user_caption(caption):
-    lines = []
+def format_user_caption(user_caption):
 
+    result = []
     first = True
 
-    for line in caption.splitlines():
-        clean = line.strip()
+    for line in user_caption.splitlines():
 
-        if not clean:
-            lines.append("")
+        line = line.strip()
+
+        if not line:
+            result.append("")
             continue
 
-        escaped = html.escape(clean)
+        escaped = html.escape(line)
 
-        if first or "$" in clean:
-            lines.append(
+        if first or "$" in line:
+            result.append(
                 f"<b>{escaped}</b>"
             )
         else:
-            lines.append(escaped)
+            result.append(escaped)
 
         first = False
 
-    return "\n".join(lines).strip()
+    return "\n".join(result).strip()
 
 
-def build_caption(caption):
-    top = format_user_caption(caption)
+def build_caption(user_caption):
+
+    top = format_user_caption(
+        user_caption
+    )
 
     bottom = (
         f'📞 Тел. (Viber): '
         f'<a href="tel:{PHONE_LINK}">'
-        f'<b>{PHONE}</b></a>'
-        f' - <b>{SELLER_NAME}</b>\n\n'
-        f'🏦 <a href="{CREDIT_URL}">КРЕДИТ</a>\n'
+        f'<b>{PHONE}</b></a> - '
+        f'<b>{SELLER_NAME}</b>\n\n'
+
+        f'🏦 <a href="{CREDIT_URL}">'
+        f'КРЕДИТ</a>\n'
+
         f'📍 <a href="{LOCATION_URL}">'
         f'РОЗТАШУВАННЯ</a>\n'
-        f'🎵 <a href="{TIKTOK_URL}">TIKTOK</a>\n\n'
+
+        f'🎵 <a href="{TIKTOK_URL}">'
+        f'TIKTOK</a>\n\n'
+
         f'📸 Фото авто, відео, яким воно приїхало, '
         f'а також відео виявлення та усунення '
-        f'несправностей — <b>кнопка нижче 👇</b>'
+        f'несправностей — '
+        f'<b>кнопка нижче 👇</b>'
     )
 
-    return top + "\n\n" + bottom
+    if top:
+        return top + "\n\n" + bottom
 
-
-def make_topic_name(caption):
-    lines = [
-        x.strip()
-        for x in caption.splitlines()
-        if x.strip()
-    ]
-
-    if not lines:
-        return "Автомобіль"
-
-    return lines[0][:120]
-
-
-# =========================================================
-# ІСТОРІЯ АВТОМОБІЛЯ
-# =========================================================
-
-async def create_history_topic(context, caption):
-    name = make_topic_name(caption)
-
-    topic = await context.bot.create_forum_topic(
-        chat_id=HISTORY_CHAT_ID,
-        name=name,
-    )
-
-    topic_id = topic.message_thread_id
-
-    return {
-        "topic_id": topic_id,
-        "topic_name": name,
-        "history_url": (
-            f"https://t.me/{HISTORY_USERNAME}/{topic_id}"
-        ),
-    }
-
-
-async def send_single_media_to_topic(
-    context,
-    topic_id,
-    media_item,
-):
-    kind, file_id = media_item
-
-    if kind == "photo":
-        await context.bot.send_photo(
-            chat_id=HISTORY_CHAT_ID,
-            photo=file_id,
-            message_thread_id=topic_id,
-        )
-
-    elif kind == "video":
-        await context.bot.send_video(
-            chat_id=HISTORY_CHAT_ID,
-            video=file_id,
-            message_thread_id=topic_id,
-        )
-
-
-async def upload_media_to_topic(
-    context,
-    topic_id,
-    media,
-):
-    index = 0
-
-    while index < len(media):
-        remaining = len(media) - index
-
-        if remaining == 1:
-            await send_single_media_to_topic(
-                context,
-                topic_id,
-                media[index],
-            )
-
-            index += 1
-
-            await asyncio.sleep(0.5)
-
-            continue
-
-        batch = media[
-            index:index + min(10, remaining)
-        ]
-
-        group = []
-
-        for kind, file_id in batch:
-            if kind == "photo":
-                group.append(
-                    InputMediaPhoto(media=file_id)
-                )
-
-            elif kind == "video":
-                group.append(
-                    InputMediaVideo(media=file_id)
-                )
-
-        if group:
-            await context.bot.send_media_group(
-                chat_id=HISTORY_CHAT_ID,
-                message_thread_id=topic_id,
-                media=group,
-                read_timeout=60,
-                write_timeout=60,
-            )
-
-        index += len(batch)
-
-        await asyncio.sleep(1)
+    return bottom
 
 
 # =========================================================
@@ -517,30 +480,45 @@ async def listing_keyboard(
     history_url,
     token,
 ):
+
     inbox_admin()
 
     me = await bot.get_me()
 
-    contact_url = (
-        f"https://t.me/{me.username}?start={token}"
-    )
+    if not me.username:
+        raise RuntimeError(
+            "Не знайдено username бота."
+        )
 
-    return InlineKeyboardMarkup(
+    return InlineKeyboardMarkup([
         [
-            [
-                InlineKeyboardButton(
-                    HISTORY_BUTTON_TEXT,
-                    url=history_url,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    CONTACT_BUTTON_TEXT,
-                    url=contact_url,
-                )
-            ],
-        ]
-    )
+            InlineKeyboardButton(
+                HISTORY_BUTTON_TEXT,
+                url=history_url,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                CONTACT_BUTTON_TEXT,
+                url=(
+                    f"https://t.me/{me.username}"
+                    f"?start={token}"
+                ),
+            )
+        ],
+    ])
+
+
+def sold_keyboard(history_url):
+
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                HISTORY_BUTTON_TEXT,
+                url=history_url,
+            )
+        ],
+    ])
 
 
 def register_listing(
@@ -553,12 +531,8 @@ def register_listing(
     parse_mode,
     topic,
 ):
-    listings = data.setdefault(
-        "_listings",
-        {},
-    )
 
-    listings[token] = {
+    listing_records(data)[token] = {
         "chat": posted.chat_id,
         "message": posted.message_id,
         "kind": kind,
@@ -567,29 +541,228 @@ def register_listing(
         "parse_mode": parse_mode,
         "name": topic["topic_name"],
         "topic": topic["topic_id"],
+        "history_url": topic["history_url"],
     }
 
 
 # =========================================================
-# ПУБЛІКАЦІЯ
+# СТВОРЕННЯ ІСТОРІЇ АВТОМОБІЛЯ
+# =========================================================
+
+async def create_history_topic(
+    context,
+    caption,
+):
+
+    name = make_topic_name(caption)
+
+    topic = await context.bot.create_forum_topic(
+        chat_id=HISTORY_CHAT_ID,
+        name=name,
+    )
+
+    topic_id = topic.message_thread_id
+
+    if not topic_id:
+        raise RuntimeError(
+            "Не вдалося створити історію."
+        )
+
+    return {
+        "topic_id": topic_id,
+        "topic_name": name,
+        "history_url": (
+            f"https://t.me/"
+            f"{HISTORY_USERNAME}/{topic_id}"
+        ),
+    }
+
+
+async def upload_media_to_topic(
+    context,
+    topic_id,
+    media,
+):
+
+    for index in range(0, len(media), 10):
+
+        batch = media[index:index + 10]
+
+        if len(batch) == 1:
+
+            kind, file_id = batch[0]
+
+            send = (
+                context.bot.send_photo
+                if kind == "photo"
+                else context.bot.send_video
+            )
+
+            await send(
+                chat_id=HISTORY_CHAT_ID,
+                message_thread_id=topic_id,
+                **{kind: file_id},
+            )
+
+        else:
+
+            group = []
+
+            for kind, file_id in batch:
+
+                if kind == "photo":
+                    group.append(
+                        InputMediaPhoto(
+                            media=file_id
+                        )
+                    )
+                else:
+                    group.append(
+                        InputMediaVideo(
+                            media=file_id
+                        )
+                    )
+
+            await context.bot.send_media_group(
+                chat_id=HISTORY_CHAT_ID,
+                message_thread_id=topic_id,
+                media=group,
+            )
+
+        await asyncio.sleep(0.5)
+
+
+# =========================================================
+# ВИДАЛЕННЯ СТАРИХ ДОПИСІВ
+# =========================================================
+
+async def delete_channel_post(
+    bot,
+    channel,
+    chat_id,
+    message_id,
+):
+
+    chat = await bot.get_chat(channel)
+
+    if (
+        chat.id != int(chat_id)
+        or chat.type != "channel"
+    ):
+        raise RuntimeError(
+            "Канал не відповідає оригіналу."
+        )
+
+    message_id = int(message_id)
+
+    try:
+
+        deleted = await bot.delete_message(
+            chat_id=chat.id,
+            message_id=message_id,
+        )
+
+        if deleted:
+            return
+
+    except TelegramError as e:
+
+        if "message to delete not found" in str(e).lower():
+            return
+
+        log.warning(
+            "Звичайне видалення недоступне."
+        )
+
+    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        raise RuntimeError(
+            "Для видалення старих дописів потрібні "
+            "TELEGRAM_API_ID та TELEGRAM_API_HASH."
+        )
+
+    if not chat.username:
+        raise RuntimeError(
+            "Потрібен публічний username каналу."
+        )
+
+    from telethon import TelegramClient, utils
+    from telethon.sessions import MemorySession
+    from telethon.tl.functions.channels import (
+        DeleteMessagesRequest,
+    )
+
+    client = TelegramClient(
+        MemorySession(),
+        int(TELEGRAM_API_ID),
+        TELEGRAM_API_HASH,
+    )
+
+    try:
+
+        await client.start(
+            bot_token=BOT_TOKEN
+        )
+
+        peer = await client.get_input_entity(
+            "@" + chat.username
+        )
+
+        if utils.get_peer_id(peer) != chat.id:
+            raise RuntimeError(
+                "Неправильний ID каналу."
+            )
+
+        await client(
+            DeleteMessagesRequest(
+                channel=peer,
+                id=[message_id],
+            )
+        )
+
+        remaining = await client.get_messages(
+            peer,
+            ids=message_id,
+        )
+
+        if (
+            remaining is not None
+            and getattr(
+                remaining,
+                "message",
+                None,
+            ) is not None
+        ):
+            raise RuntimeError(
+                "Видалення не підтверджено."
+            )
+
+    finally:
+        await client.disconnect()
+
+
+# =========================================================
+# ПУБЛІКАЦІЯ АВТОМОБІЛЯ
 # =========================================================
 
 async def publish_listing(context, session):
-    bot = context.bot
 
+    bot = context.bot
     data = await load_preps(bot)
 
     mode = session["mode"]
-
     media = session["media"]
+    user_caption = session["caption"]
 
-    caption = session["caption"]
+    if not media:
+        raise RuntimeError(
+            "Додай фото або відео."
+        )
 
-    inbox_admin()
+    item = None
 
-    if mode in ("sale", "add"):
+    if mode in ("add", "sale"):
+
         key = session["prep_key"]
-
         item = data.get(key)
 
         if not item or item.get("sold_post"):
@@ -599,63 +772,79 @@ async def publish_listing(context, session):
 
         topic = item["topic"]
 
-        if mode == "add":
-            await upload_media_to_topic(
-                context,
-                topic["topic_id"],
-                media,
+    else:
+
+        if not user_caption:
+            raise RuntimeError(
+                "Додай опис автомобіля."
             )
 
-            return "✅ Матеріали додано до історії."
-
-    elif mode in ("prep", "new"):
         topic = None
 
-    else:
-        raise RuntimeError(
-            "Невідомий режим."
+    if mode == "add":
+
+        await upload_media_to_topic(
+            context,
+            topic["topic_id"],
+            media,
+        )
+
+        return (
+            "✅ Матеріали додано до історії авто."
         )
 
     if mode == "prep":
-        final_caption = (
-            "🚧 АВТО У ПІДГОТОВЦІ\n\n"
-            + caption
-        )
 
-        target = PREP_CHANNEL_ID
+        caption = (
+            "🚧 АВТО У ПІДГОТОВЦІ\n\n"
+            + user_caption
+        )
 
         parse_mode = None
+        target = PREP_CHANNEL_ID
 
     else:
-        final_caption = build_caption(caption)
 
+        caption = build_caption(user_caption)
+        parse_mode = "HTML"
         target = CHANNEL_ID
 
-        parse_mode = "HTML"
-
-    if len(final_caption) > 1024:
+    if len(caption) > 1024:
         raise RuntimeError(
-            "Скороти опис автомобіля."
+            "Опис занадто довгий. Скороти текст."
         )
+
+    inbox_admin()
 
     if topic is None:
-        topic = await create_history_topic(
-            context,
-            caption,
-        )
+
+        topic = session.get("created_topic")
+
+        if topic is None:
+            topic = await create_history_topic(
+                context,
+                user_caption,
+            )
+
+            session["created_topic"] = topic
 
     topic_id = topic["topic_id"]
 
-    await upload_media_to_topic(
-        context,
-        topic_id,
-        media,
-    )
+    if not session.get("history_uploaded"):
 
-    if mode == "prep":
-        token = f"p_{topic_id}"
-    else:
-        token = f"s_{topic_id}"
+        await upload_media_to_topic(
+            context,
+            topic_id,
+            media,
+        )
+
+        session["history_uploaded"] = True
+
+    token = (
+        f"p_{topic_id}"
+        if mode == "prep"
+        else f"s_{topic_id}"
+    )
 
     keyboard = await listing_keyboard(
         bot,
@@ -671,17 +860,19 @@ async def publish_listing(context, session):
         else bot.send_video
     )
 
-    posted = await send(
-        chat_id=target,
-        **{kind: file_id},
-        caption=final_caption,
-        parse_mode=parse_mode,
-        reply_markup=keyboard,
-        read_timeout=60,
-        write_timeout=60,
-    )
+    posted = session.get("published_post")
 
-    session["published"] = True
+    if posted is None:
+
+        posted = await send(
+            chat_id=target,
+            **{kind: file_id},
+            caption=caption,
+            parse_mode=parse_mode,
+            reply_markup=keyboard,
+        )
+
+        session["published_post"] = posted
 
     register_listing(
         data,
@@ -689,15 +880,14 @@ async def publish_listing(context, session):
         posted,
         kind,
         file_id,
-        final_caption,
+        caption,
         parse_mode,
         topic,
     )
 
     if mode == "prep":
-        key = str(topic_id)
 
-        data[key] = {
+        data[str(topic_id)] = {
             "name": topic["topic_name"],
             "topic": topic,
             "prep_chat": posted.chat_id,
@@ -707,416 +897,836 @@ async def publish_listing(context, session):
         await save_preps(bot, data)
 
         return (
-            "✅ Авто опубліковано в підготовці."
+            "✅ Авто опубліковано у підготовці."
         )
 
-    if mode == "new":
+    if mode == "sale":
+
+        item["sold_post"] = posted.message_id
+        item["prep_delete_pending"] = True
+
         await save_preps(bot, data)
 
-        return (
-            "✅ Оголошення опубліковано.\n"
-            "✅ Історію створено."
-        )
+        try:
 
-    item["sold_post"] = posted.message_id
+            await delete_channel_post(
+                bot,
+                PREP_CHANNEL_ID,
+                item["prep_chat"],
+                item["prep_message"],
+            )
 
-    item["prep_delete_pending"] = True
+        except Exception:
 
-    await save_preps(bot, data)
+            log.exception(
+                "Не вдалося видалити підготовку."
+            )
 
-    try:
-        await delete_preparation_post(
-            bot,
-            item,
-        )
+            return (
+                "✅ Авто виставлено на продаж.\n"
+                "⚠️ Старий допис залишився.\n"
+                "Використай /retrydelete."
+            )
 
-    except Exception:
-        log.exception("Preparation deletion failed")
+        item["prep_delete_pending"] = False
+
+        try:
+            await save_preps(bot, data)
+        except Exception:
+            log.exception(
+                "Не записано статус видалення."
+            )
 
         return (
             "✅ Авто виставлено на продаж.\n"
-            "⚠️ Старий допис не вдалося видалити.\n"
-            "Для повторної спроби /retrydelete"
+            "✅ Історія збережена.\n"
+            "✅ Допис із підготовки видалено."
         )
 
-    item["prep_delete_pending"] = False
+    await save_preps(bot, data)
+
+    return (
+        "✅ Оголошення опубліковано.\n"
+        "📸 Історію автомобіля створено."
+    )
+
+
+# =========================================================
+# АВТО У ПІДГОТОВЦІ
+# =========================================================
+
+async def show_preparation(message, bot):
+
+    data = await load_preps(bot)
+
+    active = [
+        (key, item)
+        for key, item in data.items()
+        if key.isdigit()
+        and not item.get("sold_post")
+    ]
+
+    if not active:
+
+        await message.reply_text(
+            "Немає автомобілів у підготовці."
+        )
+        return
+
+    for key, item in active:
+
+        rows = [
+            [
+                InlineKeyboardButton(
+                    "📸 Фото та відео",
+                    url=item["topic"]["history_url"],
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "➕ Додати матеріали",
+                    callback_data=f"prep:add:{key}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "✅ Виставити на продаж",
+                    callback_data=f"prep:sale:{key}",
+                )
+            ],
+        ]
+
+        keyboard = InlineKeyboardMarkup(rows)
+
+        title = f"{item['name']} — №{key}"
+
+        try:
+
+            await bot.copy_message(
+                chat_id=message.chat_id,
+                from_chat_id=item["prep_chat"],
+                message_id=item["prep_message"],
+                caption=title,
+                reply_markup=keyboard,
+            )
+
+        except TelegramError:
+
+            await message.reply_text(
+                title,
+                reply_markup=keyboard,
+            )
+
+
+async def prep_callback(update, context):
+
+    q = update.callback_query
+
+    if (
+        q.from_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
+        await q.answer("Немає доступу.")
+        return
+
+    await q.answer()
+
+    _, mode, key = q.data.split(":")
+
+    try:
+
+        data = await load_preps(context.bot)
+        item = data.get(key)
+
+        if not item or item.get("sold_post"):
+
+            await q.message.reply_text(
+                "Авто вже не у підготовці."
+            )
+            return
+
+        new_session(q.from_user.id, mode)
+
+        sessions[q.from_user.id]["prep_key"] = key
+
+        if mode == "sale":
+
+            prompt = (
+                "Надішли нове головне фото або відео "
+                "з повним текстом оголошення та ціною."
+            )
+
+        else:
+
+            prompt = (
+                "Надішли додаткові фото та відео."
+            )
+
+        await q.message.reply_text(
+            f"🚘 {item['name']}\n\n"
+            f"{prompt}\n\n"
+            "Потім натисни «🚀 Опублікувати».",
+            reply_markup=CREATE_KEYBOARD,
+        )
+
+    except Exception as e:
+
+        await q.message.reply_text(
+            f"❌ Помилка: {e}"
+        )
+
+
+# =========================================================
+# ВИДАЛЕННЯ ЦІНИ
+# =========================================================
+
+AMOUNT = (
+    r"(?:\d{1,3}"
+    r"(?:[ .,'’\u00a0\u202f]\d{3})+"
+    r"|\d+)"
+    r"(?:[.,]\d{1,2})?"
+)
+
+CURRENCY = (
+    r"(?:USD|EUR|UAH|грн\.?|"
+    r"дол(?:ар(?:ів|и)?)?\.?|"
+    r"євро|[$€₴])"
+)
+
+PRICE_LABEL = (
+    r"(?:ціна|вартість|price)"
+    r"(?:\s+(?:авто(?:мобіля)?|продажу))?"
+    r"\s*[:=—–-]?\s*"
+)
+
+PRICE_PATTERN = re.compile(
+    rf"(?:[💰💵💲🤑🏷🔥️]+\s*)?"
+    rf"(?:{PRICE_LABEL})?"
+    rf"(?:{CURRENCY}\s*{AMOUNT}"
+    rf"(?:\s*{CURRENCY})?"
+    rf"|{AMOUNT}\s*{CURRENCY})"
+    rf"|(?:[💰💵💲🏷️]+\s*"
+    rf"|{PRICE_LABEL}){AMOUNT}",
+    re.IGNORECASE,
+)
+
+
+def remove_price(caption):
+
+    head, marker, tail = caption.partition(
+        "📞 Тел. (Viber)"
+    )
+
+    result = []
+
+    for line in head.splitlines():
+
+        bold = (
+            line.startswith("<b>")
+            and line.endswith("</b>")
+        )
+
+        raw = line[3:-4] if bold else line
+
+        raw = re.sub(
+            r"\b((?:19|20)\d{2})\s+"
+            r"([$€₴])(?=\s*\d)",
+            r"\1 | \2",
+            raw,
+        )
+
+        if not PRICE_PATTERN.search(raw):
+            result.append(line)
+            continue
+
+        clean = PRICE_PATTERN.sub(
+            "",
+            raw,
+        ).strip(" \t|•:–—-,💰💵💲️")
+
+        clean = re.sub(
+            r"^(?:ціна|вартість|price)"
+            r"\s*[:=—–-]?\s*$",
+            "",
+            clean,
+            flags=re.IGNORECASE,
+        )
+
+        if not clean:
+            continue
+
+        if re.fullmatch(
+            r"[\W_]*(?:торг|договірна)?[\W_]*",
+            clean,
+            re.IGNORECASE,
+        ):
+            continue
+
+        if bold:
+            result.append(f"<b>{clean}</b>")
+        else:
+            result.append(clean)
+
+    top = re.sub(
+        r"\n{3,}",
+        "\n\n",
+        "\n".join(result).strip(),
+    )
+
+    if marker:
+
+        return (
+            top
+            + ("\n\n" if top else "")
+            + marker
+            + tail
+        ).strip()
+
+    return top
+
+
+# =========================================================
+# ПЕРЕНЕСЕННЯ У ПРОДАНІ
+# =========================================================
+
+def archive_history(record):
+
+    url = record.get("history_url")
+
+    if not url:
+
+        url = (
+            f"https://t.me/"
+            f"{HISTORY_USERNAME}/"
+            f"{record['topic']}"
+        )
+
+    return sold_keyboard(url)
+
+
+def archive_keys(rows):
+
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                label,
+                callback_data="archive:" + action,
+            )
+        ]
+        for label, action in rows
+    ])
+
+
+async def archive_menu(
+    message,
+    bot,
+    page=0,
+):
+
+    data = await load_preps(bot)
+
+    items = [
+        (key, record)
+        for key, record in listing_records(data).items()
+        if re.fullmatch(r"s_\d+", key)
+        and not record.get("archive_done")
+    ]
+
+    items.sort(
+        key=lambda pair: pair[1]["message"],
+        reverse=True,
+    )
+
+    page = max(
+        0,
+        min(page, (len(items) - 1) // 10),
+    )
+
+    rows = []
+
+    for key, record in items[
+        page * 10:page * 10 + 10
+    ]:
+
+        if record.get("archive_id"):
+            prefix = "🔄 Видалити оригінал"
+        else:
+            prefix = "🚘"
+
+        name = record["name"][:38]
+
+        rows.append((
+            f"{prefix} {name} №{record['message']}",
+            f"view:{key}",
+        ))
+
+    if page > 0:
+        rows.append((
+            "⬅️ Назад",
+            f"page:{page - 1}",
+        ))
+
+    if len(items) > (page + 1) * 10:
+        rows.append((
+            "Далі ➡️",
+            f"page:{page + 1}",
+        ))
+
+    rows.append((
+        "❌ Скасувати",
+        "cancel",
+    ))
+
+    await message.reply_text(
+        "🚘 Обери проданий автомобіль.\n\n"
+        "Якщо автомобіля немає у списку, "
+        "перешли сюди його оголошення "
+        "з основного каналу, "
+        "не приховуючи автора.",
+        reply_markup=archive_keys(rows),
+    )
+
+
+async def archive_preview(
+    message,
+    bot,
+    key,
+    record,
+):
+
+    if record.get("archive_id"):
+
+        await message.reply_text(
+            "Авто вже опубліковане у проданих.\n\n"
+            "Повторити видалення оригіналу?",
+            reply_markup=archive_keys([
+                (
+                    "✅ Видалити оригінал",
+                    f"go:{key}",
+                ),
+                (
+                    "❌ Скасувати",
+                    "cancel",
+                ),
+            ]),
+        )
+        return
+
+    caption = remove_price(
+        record["caption"]
+    )
+
+    if not caption:
+        raise RuntimeError(
+            "Порожній опис автомобіля."
+        )
+
+    kind = record["kind"]
+
+    send = (
+        bot.send_video
+        if kind == "video"
+        else bot.send_photo
+    )
+
+    await send(
+        chat_id=message.chat_id,
+        **{kind: record["file"]},
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=archive_history(record),
+    )
+
+    link = telegram_post_url(
+        CHANNEL_ID,
+        record["message"],
+    )
+
+    await message.reply_text(
+        "👆 Так виглядатиме оголошення "
+        "у проданих.\n\n"
+        "Перевір, чи прибрано ціну.\n\n"
+        "Перенести автомобіль у продані "
+        "та видалити оригінал?\n\n"
+        f"{link or ''}",
+        reply_markup=archive_keys([
+            (
+                "✅ Так, перенести",
+                f"go:{key}:{record['message']}",
+            ),
+            (
+                "❌ Скасувати",
+                "cancel",
+            ),
+        ]),
+    )
+
+
+async def archive_move(bot, data, record):
+
+    source = await bot.get_chat(CHANNEL_ID)
+
+    target = await bot.get_chat(
+        SOLD_CHANNEL_ID
+    )
+
+    if (
+        source.type != "channel"
+        or target.type != "channel"
+        or source.id != record["chat"]
+        or source.id == target.id
+    ):
+        return (
+            "⚠️ Неправильні налаштування каналів."
+        )
+
+    if record.get("archive_done"):
+        return "Авто вже перенесено."
+
+    if not record.get("archive_id"):
+
+        caption = remove_price(
+            record["caption"]
+        )
+
+        if not caption:
+            return "Опис порожній. Перенесення зупинено."
+
+        kind = record["kind"]
+
+        send = (
+            bot.send_video
+            if kind == "video"
+            else bot.send_photo
+        )
+
+        posted = await send(
+            chat_id=target.id,
+            **{kind: record["file"]},
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=archive_history(record),
+        )
+
+        record["archive_id"] = posted.message_id
+        record["archive_chat"] = target.id
+
+        try:
+
+            await save_preps(bot, data)
+
+        except Exception:
+
+            log.exception(
+                "Помилка запису перенесення."
+            )
+
+            return (
+                "⚠️ Авто опубліковане у проданих, "
+                "але база не підтвердила запис.\n\n"
+                "Оригінал залишився. "
+                "Перевір обидва канали перед повтором."
+            )
+
+    if record.get("archive_chat") != target.id:
+
+        return (
+            "⚠️ Канал проданих змінився. "
+            "Оригінал збережено."
+        )
+
+    try:
+
+        await delete_channel_post(
+            bot,
+            CHANNEL_ID,
+            record["chat"],
+            record["message"],
+        )
+
+    except Exception:
+
+        log.exception(
+            "Помилка видалення оригіналу."
+        )
+
+        return (
+            "✅ Авто опубліковане у проданих.\n\n"
+            "⚠️ Не вдалося видалити оригінал.\n"
+            "Повтори через меню перенесення. "
+            "Дублікат створюватися не буде."
+        )
+
+    record["archive_done"] = True
 
     try:
         await save_preps(bot, data)
 
     except Exception:
-        log.exception("Deletion status save failed")
-
         return (
-            "✅ Авто опубліковано.\n"
-            "✅ Старий допис видалено.\n"
-            "⚠️ Помилка запису статусу."
+            "✅ Авто перенесено.\n"
+            "⚠️ Статус видалення не записано в базу."
         )
 
     return (
-        "✅ Авто виставлено на продаж.\n"
-        "✅ Старий допис видалено.\n"
-        "✅ Історію автомобіля збережено."
+        "✅ Автомобіль перенесено у продані.\n\n"
+        "✅ Оригінал видалено.\n"
+        "✅ Історія автомобіля збережена."
     )
 
 
-# =========================================================
-# TELETHON
-# =========================================================
+async def archive_callback(update, context):
 
-def create_telethon_client():
-    from telethon import TelegramClient
+    q = update.callback_query
 
-    from telethon.sessions import MemorySession
+    if (
+        q.from_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
+        await q.answer("Немає доступу.")
+        return
 
-    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        raise RuntimeError(
-            "Не налаштовано Telegram API."
-        )
+    await q.answer()
 
-    return TelegramClient(
-        MemorySession(),
-        int(TELEGRAM_API_ID),
-        TELEGRAM_API_HASH,
-    )
-
-
-# =========================================================
-# АВТОМАТИЧНЕ ВИДАЛЕННЯ
-# =========================================================
-
-async def delete_preparation_post(bot, item):
-    chat_id = int(item["prep_chat"])
-
-    message_id = int(item["prep_message"])
-
-    chat = await bot.get_chat(
-        PREP_CHANNEL_ID
-    )
-
-    if chat.id != chat_id:
-        raise RuntimeError(
-            "Неправильний канал підготовки."
-        )
-
-    if chat.type != "channel":
-        raise RuntimeError(
-            "Неправильний тип каналу."
-        )
-
-    if not item.get("sold_post"):
-        raise RuntimeError(
-            "Продаж ще не опублікований."
-        )
+    parts = q.data.split(":")
 
     try:
-        deleted = await bot.delete_message(
-            chat_id=chat_id,
-            message_id=message_id,
-            read_timeout=30,
-        )
 
-        if deleted:
+        action = parts[1]
+
+        if action == "cancel":
+
+            await q.edit_message_text(
+                "❌ Перенесення скасовано."
+            )
             return
 
-    except TelegramError:
-        log.warning("Trying Telethon deletion")
+        if action == "page":
 
-    from telethon import utils
-
-    from telethon.tl.functions.channels import (
-        DeleteMessagesRequest,
-    )
-
-    if not chat.username:
-        raise RuntimeError(
-            "Канал не має username."
-        )
-
-    client = create_telethon_client()
-
-    try:
-        await client.start(
-            bot_token=BOT_TOKEN
-        )
-
-        peer = await client.get_input_entity(
-            "@" + chat.username
-        )
-
-        if utils.get_peer_id(peer) != chat_id:
-            raise RuntimeError(
-                "ID каналу не збігається."
+            await archive_menu(
+                q.message,
+                context.bot,
+                int(parts[2]),
             )
+            return
 
-        await client(
-            DeleteMessagesRequest(
-                channel=peer,
-                id=[message_id],
-            )
-        )
-
-        remaining = await client.get_messages(
-            peer,
-            ids=message_id,
-        )
-
-        if remaining is not None:
-            if getattr(
-                remaining,
-                "message",
-                None,
-            ) is not None:
-                raise RuntimeError(
-                    "Допис залишився в каналі."
-                )
-
-    finally:
-        await client.disconnect()
-
-
-async def retrydelete(update, context):
-    if not is_admin(update):
-        return
-
-    try:
         data = await load_preps(context.bot)
 
-        removed = 0
+        key = parts[2]
 
-        failed = 0
+        record = listing_records(data).get(key)
 
-        for key, item in data.items():
-            if not key.isdigit():
-                continue
+        if not record or record.get("archive_done"):
 
-            if not item.get("sold_post"):
-                continue
+            await q.message.reply_text(
+                "Автомобіль уже неактивний."
+            )
+            return
 
-            if not item.get("prep_delete_pending"):
-                continue
+        if action == "view":
 
-            try:
-                await delete_preparation_post(
-                    context.bot,
-                    item,
+            await archive_preview(
+                q.message,
+                context.bot,
+                key,
+                record,
+            )
+            return
+
+        if action == "go":
+
+            if (
+                not record.get("archive_id")
+                and parts[3:] != [
+                    str(record["message"])
+                ]
+            ):
+                await q.message.reply_text(
+                    "Відкрий оголошення повторно."
                 )
+                return
 
-                item["prep_delete_pending"] = False
+            await q.edit_message_text(
+                "⏳ Переношу автомобіль у продані..."
+            )
 
-                await save_preps(
-                    context.bot,
-                    data,
-                )
+            result = await archive_move(
+                context.bot,
+                data,
+                record,
+            )
 
-                removed += 1
-
-            except Exception:
-                failed += 1
-
-                log.exception("Retry failed")
-
-        await update.message.reply_text(
-            f"✅ Видалено: {removed}\n"
-            f"❌ Не вдалося: {failed}"
-        )
+            await q.message.reply_text(
+                result,
+                reply_markup=MAIN_KEYBOARD,
+            )
 
     except Exception as e:
-        await update.message.reply_text(
-            f"❌ {e}"
+
+        log.exception(
+            "Помилка перенесення."
+        )
+
+        await q.message.reply_text(
+            f"❌ Помилка: {e}\n\n"
+            "Перед повтором перевір обидва канали.",
+            reply_markup=MAIN_KEYBOARD,
         )
 
 
 # =========================================================
-# ВІДНОВЛЕННЯ ОГОЛОШЕННЯ №434
+# ПЕРЕНЕСЕННЯ СТАРИХ ОГОЛОШЕНЬ
 # =========================================================
 
-async def fix434(update, context):
-    if not is_admin(update):
-        return
+async def archive_forward(message, bot):
 
-    bot = context.bot
-
-    msg = update.message
-
-    await msg.reply_text(
-        "⏳ Відновлюю оголошення №434..."
+    origin = getattr(
+        message,
+        "forward_origin",
+        None,
     )
 
-    client = None
-
-    try:
-        from telethon import utils
-
-        data = await load_preps(bot)
-
-        client = create_telethon_client()
-
-        await client.start(
-            bot_token=BOT_TOKEN
+    chat = (
+        getattr(origin, "chat", None)
+        or getattr(
+            message,
+            "forward_from_chat",
+            None,
         )
+    )
 
-        peer = await client.get_input_entity(
-            "@yourbestauto1"
+    mid = (
+        getattr(origin, "message_id", None)
+        or getattr(
+            message,
+            "forward_from_message_id",
+            None,
         )
+    )
 
-        chat = await bot.get_chat(
-            CHANNEL_ID
-        )
+    if not chat or not mid:
+        return False
 
-        if utils.get_peer_id(peer) != chat.id:
-            raise RuntimeError(
-                "Неправильний канал."
-            )
+    source = await bot.get_chat(CHANNEL_ID)
 
-        post = await client.get_messages(
-            peer,
-            ids=434,
-        )
+    if chat.id != source.id:
+        return False
 
-        if not post:
-            raise RuntimeError(
-                "Допис №434 відсутній."
-            )
+    data = await load_preps(bot)
+    records = listing_records(data)
 
-        token = None
+    for key, record in records.items():
 
-        history_url = None
+        if (
+            key.startswith("s_")
+            and record["chat"] == chat.id
+            and record["message"] == mid
+        ):
 
-        me = await bot.get_me()
+            if record.get("archive_done"):
 
-        for row in post.buttons or []:
-            for button in row:
-                url = button.url or ""
-
-                match = re.fullmatch(
-                    r"https://t\.me/"
-                    + re.escape(me.username)
-                    + r"\?start=(s_[0-9]+)",
-                    url,
-                    re.I,
+                await message.reply_text(
+                    "Це авто вже у проданих."
                 )
 
-                if match:
-                    token = match[1]
+            else:
 
-                if url.lower().startswith(
-                    "https://t.me/"
-                    + HISTORY_USERNAME.lower()
-                    + "/"
-                ):
-                    history_url = url
+                await archive_preview(
+                    message,
+                    bot,
+                    key,
+                    record,
+                )
 
-        if not token or not history_url:
-            raise RuntimeError(
-                "Не знайдено потрібних кнопок."
+            return True
+
+    buttons = (
+        message.reply_markup.inline_keyboard
+        if message.reply_markup
+        else []
+    )
+
+    match = None
+
+    for row in buttons:
+
+        for button in row:
+
+            match = re.fullmatch(
+                rf"https://t\.me/"
+                rf"{re.escape(HISTORY_USERNAME)}"
+                rf"/(\d+)/?",
+                button.url or "",
+                re.IGNORECASE,
             )
 
-        topic_id = int(token[2:])
+            if match:
+                break
 
-        history_id = history_url.rstrip("/").split("/")[-1]
+        if match:
+            break
 
-        if history_id != str(topic_id):
-            raise RuntimeError(
-                "Ідентифікатори не збігаються."
-            )
+    if not match or not message.caption:
 
-        listings = data.setdefault(
-            "_listings",
-            {},
+        await message.reply_text(
+            "Не вдалося знайти опис або "
+            "кнопку історії.\n"
+            "Нічого не перенесено."
         )
+        return True
 
-        old = listings.get(token)
+    topic_id = int(match.group(1))
+    key = f"s_{topic_id}"
 
-        if old and (
-            old.get("message") != 434
-            or old.get("chat") != chat.id
-        ):
-            raise RuntimeError(
-                "Цей ID належить іншому авто."
-            )
+    if key in records:
 
-        forwarded = await bot.forward_message(
-            chat_id=update.effective_user.id,
-            from_chat_id=chat.id,
-            message_id=434,
-            read_timeout=60,
-            connect_timeout=30,
+        await message.reply_text(
+            "Історія вже прив'язана "
+            "до іншого оголошення."
         )
+        return True
 
-        if forwarded.video:
-            kind = "video"
+    if message.video:
 
-            file_id = forwarded.video.file_id
+        kind = "video"
+        file_id = message.video.file_id
 
-        elif forwarded.photo:
-            kind = "photo"
+    else:
 
-            file_id = forwarded.photo[-1].file_id
+        kind = "photo"
+        file_id = message.photo[-1].file_id
 
-        else:
-            raise RuntimeError(
-                "Немає відео або фото."
-            )
+    record = {
+        "chat": chat.id,
+        "message": mid,
+        "kind": kind,
+        "file": file_id,
+        "caption": message.caption_html,
+        "parse_mode": "HTML",
+        "name": make_topic_name(message.caption),
+        "topic": topic_id,
+        "history_url": (
+            f"https://t.me/"
+            f"{HISTORY_USERNAME}/{topic_id}"
+        ),
+    }
 
-        record = {
-            "chat": chat.id,
-            "message": 434,
-            "kind": kind,
-            "file": file_id,
-            "caption": forwarded.caption_html or "",
-            "parse_mode": "HTML",
-            "name": make_topic_name(
-                forwarded.caption or ""
-            ),
-            "topic": topic_id,
-        }
+    records[key] = record
 
-        if old != record:
-            listings[token] = record
+    await save_preps(bot, data)
 
-            await save_preps(
-                bot,
-                data,
-            )
+    await archive_preview(
+        message,
+        bot,
+        key,
+        record,
+    )
 
-        check = await load_preps(bot)
-
-        saved = check.get(
-            "_listings",
-            {},
-        ).get(token)
-
-        if saved != record:
-            raise RuntimeError(
-                "Запис не підтверджено."
-            )
-
-        await msg.reply_text(
-            "✅ ОГОЛОШЕННЯ №434 ВІДНОВЛЕНО\n\n"
-            f"🚘 {record['name']}\n"
-            f"📂 ID історії: {topic_id}\n"
-            f"🔗 ID прив'язки: {token}\n\n"
-            "✅ Відео або фото знайдено.\n"
-            "✅ Опис збережено.\n"
-            "✅ Запис у базі перевірено."
-        )
-
-    except Exception as e:
-        log.exception("Fix434 failed")
-
-        await msg.reply_text(
-            "❌ Помилка відновлення №434\n"
-            f"{type(e).__name__}: {e}"
-        )
-
-    finally:
-        if client is not None:
-            await client.disconnect()
+    return True
 
 
 # =========================================================
-# ПРИВАТНІ ЗВЕРНЕННЯ
+# ПРИВАТНІ ПОВІДОМЛЕННЯ КЛІЄНТІВ
 # =========================================================
 
 async def show_listing(
@@ -1125,25 +1735,24 @@ async def show_listing(
     record,
     forward=True,
 ):
+
     try:
+
         if forward:
+
             return await bot.forward_message(
                 chat_id=recipient,
                 from_chat_id=record["chat"],
                 message_id=record["message"],
-                read_timeout=30,
             )
 
         return await bot.copy_message(
             chat_id=recipient,
             from_chat_id=record["chat"],
             message_id=record["message"],
-            read_timeout=30,
         )
 
     except TelegramError:
-        if not forward:
-            raise
 
         kind = record["kind"]
 
@@ -1158,7 +1767,6 @@ async def show_listing(
             **{kind: record["file"]},
             caption=record["caption"],
             parse_mode=record.get("parse_mode"),
-            read_timeout=30,
         )
 
 
@@ -1167,43 +1775,36 @@ async def start_customer(
     context,
     token,
 ):
+
     user = update.effective_user
 
-    message = update.message
+    if user.id in ADMIN_IDS:
+
+        await update.message.reply_text(
+            "Для перевірки листування "
+            "використай інший Telegram-акаунт.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
 
     try:
+
         inbox_admin()
 
         data = await load_preps(context.bot)
 
-        listings = data.get(
-            "_listings",
-            {},
-        )
+        record = listing_records(data).get(token)
 
-        record = listings.get(token)
+        if not record or record.get("archive_id"):
 
-        if not record:
-            await message.reply_text(
-                "Оголошення не знайдено."
+            await update.message.reply_text(
+                "Це оголошення вже неактивне."
             )
             return
 
-        if token.startswith("p_"):
-            key = token[2:]
+        customer_records(data)[str(user.id)] = token
 
-            item = data.get(key, {})
-
-            if item.get("sold_post"):
-                token = f"s_{key}"
-
-                record = listings.get(token)
-
-                if not record:
-                    await message.reply_text(
-                        "Авто вже переведено в продаж."
-                    )
-                    return
+        await save_preps(context.bot, data)
 
         await show_listing(
             context.bot,
@@ -1212,58 +1813,43 @@ async def start_customer(
             forward=False,
         )
 
-        customers = data.setdefault(
-            "_customers",
-            {},
-        )
-
-        if customers.get(str(user.id)) != token:
-            customers[str(user.id)] = token
-
-            await save_preps(
-                context.bot,
-                data,
-            )
-
-        await message.reply_text(
-            "Вітаємо у Your Best Auto! 🚘\n\n"
-            "Напишіть своє запитання "
+        await update.message.reply_text(
+            "Вітаємо! Напишіть своє запитання "
             "щодо цього автомобіля.",
             reply_markup=ReplyKeyboardRemove(),
         )
 
     except Exception:
-        log.exception("Customer start failed")
 
-        await message.reply_text(
+        log.exception(
+            "Помилка відкриття звернення."
+        )
+
+        await update.message.reply_text(
             "Не вдалося відкрити звернення. "
             "Спробуйте пізніше."
         )
 
 
 async def customer_message(update, context):
-    user = update.effective_user
 
+    user = update.effective_user
     message = update.message
 
-    bot = context.bot
-
     try:
-        data = await load_preps(bot)
 
-        token = data.get(
-            "_customers",
-            {},
-        ).get(str(user.id))
+        data = await load_preps(context.bot)
 
-        record = data.get(
-            "_listings",
-            {},
-        ).get(token)
+        token = customer_records(data).get(
+            str(user.id)
+        )
+
+        record = listing_records(data).get(token)
 
         if not record:
+
             await message.reply_text(
-                "Оберіть автомобіль у каналі "
+                "Виберіть автомобіль у каналі "
                 "та натисніть «💬 НАПИСАТИ НАМ»."
             )
             return
@@ -1271,7 +1857,7 @@ async def customer_message(update, context):
         recipient = inbox_admin()
 
         await show_listing(
-            bot,
+            context.bot,
             recipient,
             record,
         )
@@ -1283,50 +1869,46 @@ async def customer_message(update, context):
 
         header = (
             "🔔 НОВЕ ЗВЕРНЕННЯ КЛІЄНТА\n\n"
-            f"👤 {name}\n\n"
+            f"👤 {name}\n"
         )
 
-        keyboard = InlineKeyboardMarkup(
+        keyboard = InlineKeyboardMarkup([
             [
-                [
-                    InlineKeyboardButton(
-                        "💬 ВІДПОВІСТИ КЛІЄНТУ",
-                        callback_data=(
-                            f"inbox:{user.id}:{token}"
-                        ),
-                    )
-                ]
+                InlineKeyboardButton(
+                    "💬 ВІДПОВІСТИ КЛІЄНТУ",
+                    callback_data=(
+                        f"inbox:{user.id}:{token}"
+                    ),
+                )
             ]
-        )
-
-        text = (
-            header
-            + "💬 "
-            + (message.text or "")
-        )
+        ])
 
         if (
             message.text
-            and len(text.encode("utf-16-le")) // 2
-            <= 4096
+            and len(
+                (header + "\n💬 " + message.text)
+                .encode("utf-16-le")
+            ) // 2 <= 4096
         ):
-            await bot.send_message(
+
+            await context.bot.send_message(
                 chat_id=recipient,
-                text=text,
+                text=header + "\n💬 " + message.text,
                 reply_markup=keyboard,
             )
 
         else:
-            await bot.send_message(
+
+            await context.bot.send_message(
                 chat_id=recipient,
                 text=(
                     header
-                    + "📎 Повідомлення нижче."
+                    + "\n📎 Повідомлення клієнта нижче."
                 ),
                 reply_markup=keyboard,
             )
 
-            await bot.copy_message(
+            await context.bot.copy_message(
                 chat_id=recipient,
                 from_chat_id=user.id,
                 message_id=message.message_id,
@@ -1337,75 +1919,77 @@ async def customer_message(update, context):
         )
 
     except Exception:
-        log.exception("Customer message failed")
+
+        log.exception(
+            "Помилка звернення клієнта."
+        )
 
         await message.reply_text(
-            "Не вдалося підтвердити надсилання."
+            "Не вдалося підтвердити надсилання. "
+            "Спробуйте пізніше."
         )
 
 
 async def inbox_reply(update, context):
+
     q = update.callback_query
 
-    if not is_admin(update):
-        await q.answer(
-            "Доступ обмежено",
-            show_alert=True,
-        )
+    if (
+        q.from_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
+        await q.answer("Немає доступу.")
         return
-
-    _, customer, token = q.data.split(":")
 
     await q.answer()
 
-    try:
-        data = await load_preps(context.bot)
+    _, customer, token = q.data.split(":")
 
-        record = data.get(
-            "_listings",
-            {},
-        ).get(token)
+    try:
+
+        data = await load_preps(context.bot)
+        record = listing_records(data).get(token)
 
         if not record:
+
             await q.message.reply_text(
                 "Оголошення не знайдено."
             )
             return
 
         await q.message.reply_text(
-            f"🚘 {record['name']}\n\n"
-            "Напиши відповідь клієнту.\n\n"
+            f"Відповідь щодо {record['name']}.\n"
+            "Напиши відповідь на це повідомлення.\n\n"
             f"YBA_REPLY:{customer}:{token}",
             reply_markup=ForceReply(
                 selective=True,
                 input_field_placeholder=(
-                    "Відповідь клієнту"
+                    "Напиши відповідь клієнту"
                 ),
             ),
         )
 
     except Exception:
-        log.exception("Reply opening failed")
 
         await q.message.reply_text(
-            "Помилка відкриття відповіді."
+            "Не вдалося відкрити відповідь."
         )
 
 
 async def handle_admin_reply(update, context):
-    message = update.message
 
+    message = update.message
     original = message.reply_to_message
 
-    if not original or not original.from_user:
+    if (
+        not original
+        or not original.from_user
+        or original.from_user.id != context.bot.id
+    ):
         return False
 
-    if original.from_user.id != context.bot.id:
-        return False
-
-    match = re.fullmatch(
-        r"🚘 [^\n]+\n\nНапиши відповідь клієнту\.\n\n"
-        r"YBA_REPLY:([0-9]+):([ps]_[0-9]+)",
+    match = re.search(
+        r"\nYBA_REPLY:([0-9]+):([ps]_[0-9]+)$",
         original.text or "",
     )
 
@@ -1415,16 +1999,13 @@ async def handle_admin_reply(update, context):
     customer, token = match.groups()
 
     try:
-        data = await load_preps(context.bot)
 
-        record = data.get(
-            "_listings",
-            {},
-        ).get(token)
+        data = await load_preps(context.bot)
+        record = listing_records(data).get(token)
 
         if not record:
             raise RuntimeError(
-                "Оголошення відсутнє."
+                "Оголошення не знайдено."
             )
 
         prefix = (
@@ -1432,22 +2013,24 @@ async def handle_admin_reply(update, context):
             f"{record['name']}\n\n"
         )
 
-        text = prefix + (message.text or "")
-
         if (
             message.text
-            and len(text.encode("utf-16-le")) // 2
-            <= 4096
+            and len(
+                (prefix + message.text)
+                .encode("utf-16-le")
+            ) // 2 <= 4096
         ):
+
             await context.bot.send_message(
                 chat_id=int(customer),
-                text=text,
+                text=prefix + message.text,
             )
 
         else:
+
             await context.bot.send_message(
                 chat_id=int(customer),
-                text=prefix.strip(),
+                text=prefix.rstrip(),
             )
 
             await context.bot.copy_message(
@@ -1462,7 +2045,10 @@ async def handle_admin_reply(update, context):
         )
 
     except Exception:
-        log.exception("Admin reply failed")
+
+        log.exception(
+            "Помилка відповіді клієнту."
+        )
 
         await message.reply_text(
             "❌ Не вдалося надіслати відповідь."
@@ -1472,774 +2058,176 @@ async def handle_admin_reply(update, context):
 
 
 # =========================================================
-# АВТО У ПІДГОТОВЦІ
-# =========================================================
-
-async def reply_with_prep_card(
-    message,
-    bot,
-    key,
-    item,
-):
-    title = f"{item['name']} — №{key}"
-
-    rows = [
-        [
-            InlineKeyboardButton(
-                "➕ Додати матеріали",
-                callback_data=f"prep:add:{key}",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "✅ Виставити на продаж",
-                callback_data=f"prep:sale:{key}",
-            )
-        ],
-    ]
-
-    url = item.get("topic", {}).get(
-        "history_url"
-    )
-
-    if url:
-        rows.insert(
-            0,
-            [
-                InlineKeyboardButton(
-                    "📸 Фото та відео",
-                    url=url,
-                )
-            ],
-        )
-
-    keyboard = InlineKeyboardMarkup(rows)
-
-    try:
-        await bot.copy_message(
-            chat_id=message.chat_id,
-            from_chat_id=item["prep_chat"],
-            message_id=item["prep_message"],
-            caption=title,
-            reply_markup=keyboard,
-            read_timeout=30,
-        )
-
-    except TelegramError:
-        await message.reply_text(
-            title,
-            reply_markup=keyboard,
-        )
-
-
-async def prep_callback(update, context):
-    q = update.callback_query
-
-    if not is_admin(update):
-        await q.answer(
-            "Доступ обмежено",
-            show_alert=True,
-        )
-        return
-
-    _, mode, key = q.data.split(":")
-
-    try:
-        data = await load_preps(context.bot)
-
-        item = data.get(key)
-
-    except Exception:
-        await q.answer(
-            "База недоступна",
-            show_alert=True,
-        )
-        return
-
-    if not item or item.get("sold_post"):
-        await q.answer(
-            "Авто вже не у підготовці.",
-            show_alert=True,
-        )
-        return
-
-    await q.answer()
-
-    sessions[q.from_user.id] = {
-        "mode": mode,
-        "prep_key": key,
-        "media": [],
-        "caption": "",
-    }
-
-    if mode == "sale":
-        prompt = (
-            "Надішли нове головне фото або відео "
-            "з повним текстом продажу."
-        )
-    else:
-        prompt = (
-            "Надішли додаткові фото та відео."
-        )
-
-    await q.message.reply_text(
-        f"{item['name']} — №{key}\n\n"
-        f"{prompt}\n\n"
-        "Потім натисни «🚀 Опублікувати».",
-        reply_markup=CREATE_KEYBOARD,
-    )
-
-
-# =========================================================
-# ПОШУК СТАРИХ ОГОЛОШЕНЬ
-# =========================================================
-
-def old_ad(m, tag, data):
-    if not m:
-        return
-
-    if tag == "s" and m.id == 401:
-        return
-
-    if not (m.photo or m.video):
-        return
-
-    if not m.raw_text:
-        return
-
-    if m.fwd_from:
-        return
-
-    if re.search(
-        r"продано|вже у продажу|вже в продажу",
-        m.raw_text,
-        re.I,
-    ):
-        return
-
-    buttons = [
-        button
-        for row in (m.buttons or [])
-        for button in row
-    ]
-
-    if len(buttons) != 1:
-        return
-
-    button = buttons[0]
-
-    if "фото" not in button.text.lower():
-        return
-
-    if "відео" not in button.text.lower():
-        return
-
-    match = re.fullmatch(
-        r"https://t\.me/"
-        + re.escape(HISTORY_USERNAME)
-        + r"/([1-9]\d*)/?",
-        button.url or "",
-        re.I,
-    )
-
-    if not match:
-        return
-
-    key = match[1]
-
-    item = data.get(key, {})
-
-    if tag == "p":
-        if item.get("sold_post"):
-            return
-
-        if item.get("prep_message") != m.id:
-            return
-
-        if item.get("prep_chat") != m.chat_id:
-            return
-
-    token = tag + "_" + key
-
-    old = data.get(
-        "_listings",
-        {},
-    ).get(token)
-
-    if old:
-        if old["chat"] != m.chat_id:
-            return
-
-        if old["message"] != m.id:
-            return
-
-    return token, button.url
-
-
-# =========================================================
-# ОНОВЛЕННЯ КНОПОК
-# =========================================================
-
-async def updatebuttons(update, context):
-    if not is_admin(update):
-        return
-
-    bot = context.bot
-
-    message = update.message
-
-    apply = context.args == ["apply"]
-
-    if context.args and not apply:
-        await message.reply_text(
-            "Використай /updatebuttons"
-        )
-        return
-
-    if apply and "buttons_preview" not in context.user_data:
-        await message.reply_text(
-            "Спочатку виконай /updatebuttons"
-        )
-        return
-
-    await message.reply_text(
-        "⏳ Перевіряю оголошення обох каналів..."
-    )
-
-    client = None
-
-    try:
-        from telethon import utils
-
-        inbox_admin()
-
-        data = await load_preps(bot)
-
-        client = create_telethon_client()
-
-        await client.start(
-            bot_token=BOT_TOKEN
-        )
-
-        channels = [
-            (
-                "s",
-                CHANNEL_ID,
-                SALE_SCAN_LIMIT,
-                "yourbestauto1",
-            ),
-            (
-                "p",
-                PREP_CHANNEL_ID,
-                PREP_SCAN_LIMIT,
-                "yourbestauto_prepare",
-            ),
-        ]
-
-        found = []
-
-        for tag, channel, limit, username in channels:
-            chat = await bot.get_chat(channel)
-
-            if (chat.username or "").lower() != username:
-                raise RuntimeError(
-                    "Неправильний канал."
-                )
-
-            peer = await client.get_input_entity(
-                "@" + username
-            )
-
-            if utils.get_peer_id(peer) != chat.id:
-                raise RuntimeError(
-                    "Не збігається ID каналу."
-                )
-
-            for start_id in range(
-                1,
-                limit + 1,
-                50,
-            ):
-                ids = list(
-                    range(
-                        start_id,
-                        min(
-                            start_id + 50,
-                            limit + 1,
-                        ),
-                    )
-                )
-
-                messages = await client.get_messages(
-                    peer,
-                    ids=ids,
-                )
-
-                for m in messages:
-                    result = old_ad(
-                        m,
-                        tag,
-                        data,
-                    )
-
-                    if result:
-                        token, url = result
-
-                        found.append(
-                            (
-                                tag,
-                                chat.id,
-                                m.id,
-                                token,
-                                url,
-                            )
-                        )
-
-                await asyncio.sleep(0.5)
-
-        counts = Counter(
-            x[3] for x in found
-        )
-
-        candidates = [
-            x for x in found
-            if counts[x[3]] == 1
-        ]
-
-        sale_count = sum(
-            1
-            for x in candidates
-            if x[0] == "s"
-        )
-
-        prep_count = sum(
-            1
-            for x in candidates
-            if x[0] == "p"
-        )
-
-        if not apply:
-            context.user_data[
-                "buttons_preview"
-            ] = candidates
-
-            report = (
-                "📋 РЕЗУЛЬТАТ ПЕРЕВІРКИ\n\n"
-                f"🚘 У продажу: {sale_count}\n"
-                f"🚧 У підготовці: {prep_count}\n"
-                f"Всього до оновлення: "
-                f"{len(candidates)}\n"
-                f"Пропущено неоднозначних: "
-                f"{len(found) - len(candidates)}\n\n"
-                "Жодних змін ще не внесено."
-            )
-
-            if candidates:
-                report += (
-                    "\n\nДля оновлення:\n"
-                    "/updatebuttons apply"
-                )
-
-            await message.reply_text(report)
-
-            return
-
-        previous = context.user_data.pop(
-            "buttons_preview",
-            [],
-        )
-
-        if candidates != previous:
-            await message.reply_text(
-                "Список оголошень змінився. "
-                "Повтори /updatebuttons"
-            )
-            return
-
-        if not candidates:
-            await message.reply_text(
-                "Немає оголошень для оновлення."
-            )
-            return
-
-        await message.reply_text(
-            "⏳ Оновлюю кнопки оголошень..."
-        )
-
-        updated = 0
-
-        errors = []
-
-        for tag, chat_id, mid, token, url in candidates:
-            try:
-                keyboard = await listing_keyboard(
-                    bot,
-                    url,
-                    token,
-                )
-
-                edited = await bot.edit_message_reply_markup(
-                    chat_id=chat_id,
-                    message_id=mid,
-                    reply_markup=keyboard,
-                    read_timeout=60,
-                    write_timeout=30,
-                    connect_timeout=30,
-                )
-
-            except TelegramError as e:
-                errors.append(
-                    f"{tag} №{mid}"
-                )
-
-                log.warning(
-                    "Cannot edit post %s: %s",
-                    mid,
-                    e,
-                )
-
-                await asyncio.sleep(1.5)
-
-                continue
-
-            try:
-                if edited.video:
-                    kind = "video"
-
-                    file_id = edited.video.file_id
-
-                elif edited.photo:
-                    kind = "photo"
-
-                    file_id = edited.photo[-1].file_id
-
-                else:
-                    raise RuntimeError(
-                        "Не вдалося отримати медіа."
-                    )
-
-                topic_id = int(token[2:])
-
-                name = make_topic_name(
-                    (edited.caption or "")
-                    .replace(
-                        "🚧 АВТО У ПІДГОТОВЦІ",
-                        "",
-                    )
-                    .strip()
-                )
-
-                topic = {
-                    "topic_name": name,
-                    "topic_id": topic_id,
-                    "history_url": url,
-                }
-
-                register_listing(
-                    data,
-                    token,
-                    edited,
-                    kind,
-                    file_id,
-                    edited.caption_html or "",
-                    "HTML",
-                    topic,
-                )
-
-                await save_preps(
-                    bot,
-                    data,
-                )
-
-                updated += 1
-
-            except Exception:
-                log.exception(
-                    "Database update failed"
-                )
-
-                try:
-                    await bot.edit_message_reply_markup(
-                        chat_id=chat_id,
-                        message_id=mid,
-                        reply_markup=InlineKeyboardMarkup(
-                            [
-                                [
-                                    InlineKeyboardButton(
-                                        HISTORY_BUTTON_TEXT,
-                                        url=url,
-                                    )
-                                ]
-                            ]
-                        ),
-                        read_timeout=30,
-                    )
-
-                except TelegramError:
-                    log.exception(
-                        "Button rollback failed"
-                    )
-
-                await message.reply_text(
-                    "⚠️ Помилка збереження бази.\n"
-                    f"Перевір допис №{mid}.\n"
-                    f"Оновлено: {updated}.\n"
-                    "Оновлення зупинено."
-                )
-
-                return
-
-            await asyncio.sleep(1.5)
-
-        report = (
-            "✅ ОНОВЛЕННЯ ЗАВЕРШЕНО\n\n"
-            f"Оновлено: {updated}\n"
-            f"Помилок: {len(errors)}"
-        )
-
-        if errors:
-            report += (
-                "\n" + ", ".join(errors[:30])
-            )
-
-        await message.reply_text(report)
-
-    except Exception as e:
-        log.exception("Update buttons failed")
-
-        await message.reply_text(
-            f"❌ Помилка перевірки: "
-            f"{type(e).__name__}"
-        )
-
-    finally:
-        if client is not None:
-            await client.disconnect()
-
-
-# =========================================================
-# КОМАНДИ БОТА
+# КОМАНДА START
 # =========================================================
 
 async def start(update, context):
-    if not update.message:
-        return
 
     if update.effective_chat.type != "private":
         return
 
-    if is_admin(update):
-        await update.message.reply_text(
-            "🚘 Your Best Auto\n\nОберіть дію.",
-            reply_markup=MAIN_KEYBOARD,
+    if (
+        context.args
+        and re.fullmatch(
+            r"[ps]_[0-9]+",
+            context.args[0],
         )
-
-        return
-
-    if context.args and re.fullmatch(
-        r"[ps]_[0-9]+",
-        context.args[0],
     ):
+
         await start_customer(
             update,
             context,
             context.args[0],
         )
-
         return
-
-    await update.message.reply_text(
-        "🚘 Your Best Auto\n\n"
-        "Оберіть автомобіль у каналі "
-        "та натисніть «💬 НАПИСАТИ НАМ».",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-
-
-async def chatid(update, context):
-    if update.message:
-        await update.message.reply_text(
-            f"Chat ID: {update.effective_chat.id}"
-        )
-
-
-async def updatepin(update, context):
-    if not is_admin(update):
-        return
-
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "🚙 Готуємо до продажу",
-                    url="https://t.me/yourbestauto_prepare",
-                    api_kwargs={"style": "primary"},
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🤝 Продані автомобілі",
-                    url="https://t.me/YourBestAuto_SoldCars",
-                    api_kwargs={"style": "success"},
-                )
-            ],
-        ]
-    )
-
-    try:
-        await context.bot.edit_message_reply_markup(
-            chat_id="@yourbestauto1",
-            message_id=401,
-            reply_markup=keyboard,
-            read_timeout=30,
-        )
-
-        await update.message.reply_text(
-            "✅ Кнопки оновлено."
-        )
-
-    except Exception as e:
-        await update.message.reply_text(
-            f"❌ Помилка: {e}"
-        )
-
-
-# =========================================================
-# ОБРОБКА ПОВІДОМЛЕНЬ
-# =========================================================
-
-async def message_handler(update, context):
-    if not update.message:
-        return
-
-    if not update.effective_user:
-        return
-
-    if update.effective_chat.type != "private":
-        return
-
-    message = update.message
 
     user_id = update.effective_user.id
 
-    if not is_admin(update):
-        await customer_message(
-            update,
-            context,
-        )
+    if user_id not in ADMIN_IDS:
 
+        await update.message.reply_text(
+            "🚘 Your Best Auto\n\n"
+            "Виберіть автомобіль у каналі "
+            "та натисніть «💬 НАПИСАТИ НАМ».",
+            reply_markup=ReplyKeyboardRemove(),
+        )
         return
 
-    if await handle_admin_reply(
-        update,
-        context,
+    cancel_session(user_id)
+
+    await update.message.reply_text(
+        "🚘 Your Best Auto\n\n"
+        "Оберіть потрібну дію 👇",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+# =========================================================
+# ОБРОБКА ТЕКСТУ
+# =========================================================
+
+async def text_handler(update, context):
+
+    if (
+        not update.message
+        or not update.effective_user
+        or update.effective_chat.type != "private"
     ):
         return
 
-    text = (
-        message.text or ""
-    ).strip()
+    user_id = update.effective_user.id
+    message = update.message
 
-    if text in (
-        "🚘 Нове оголошення",
-        "🚧 Нове авто у підготовці",
-    ):
-        mode = (
-            "prep"
-            if text == "🚧 Нове авто у підготовці"
-            else "new"
-        )
+    if user_id not in ADMIN_IDS:
 
-        sessions[user_id] = {
-            "mode": mode,
-            "media": [],
-            "caption": "",
-        }
+        await customer_message(update, context)
+        return
 
-        await message.reply_text(
-            "📸 Надішли головне фото або відео "
-            "одразу з текстом оголошення.\n\n"
-            "Потім додай інші матеріали "
-            "та натисни «🚀 Опублікувати».",
-            reply_markup=CREATE_KEYBOARD,
-        )
+    if await handle_admin_reply(update, context):
+        return
+
+    text = (message.text or "").strip()
+
+    if text == "✅ Перенести у продані":
+
+        cancel_session(user_id)
+
+        try:
+
+            await archive_menu(
+                message,
+                context.bot,
+            )
+
+        except Exception as e:
+
+            await message.reply_text(
+                f"❌ Помилка завантаження авто: {e}"
+            )
 
         return
 
     if text == "📋 Авто у підготовці":
+
         try:
-            data = await load_preps(
-                context.bot
+
+            await show_preparation(
+                message,
+                context.bot,
             )
-
-            active = [
-                (k, v)
-                for k, v in data.items()
-                if k.isdigit()
-                and not v.get("sold_post")
-            ]
-
-            if not active:
-                await message.reply_text(
-                    "Немає авто у підготовці."
-                )
-
-                return
-
-            for key, item in active:
-                await reply_with_prep_card(
-                    message,
-                    context.bot,
-                    key,
-                    item,
-                )
 
         except Exception as e:
+
             await message.reply_text(
-                f"❌ Помилка бази: {e}"
+                f"❌ Помилка: {e}"
             )
 
+        return
+
+    if text == "🚧 Нове авто у підготовці":
+
+        new_session(user_id, "prep")
+
+        await message.reply_text(
+            "🚧 Надішли головне фото або відео "
+            "з описом підготовки автомобіля.\n\n"
+            "Потім додай інші матеріали.",
+            reply_markup=CREATE_KEYBOARD,
+        )
+        return
+
+    if text == "🚘 Нове оголошення":
+
+        new_session(user_id)
+
+        await message.reply_text(
+            "📸 Надішли головне фото або відео "
+            "разом із текстом оголошення.\n\n"
+            "Перший рядок і рядок із ціною "
+            "будуть жирними.\n\n"
+            "Телефон, кредит, розташування, "
+            "TikTok і кнопки бот додасть сам.",
+            reply_markup=CREATE_KEYBOARD,
+        )
         return
 
     if text == "❌ Скасувати":
-        sessions.pop(
-            user_id,
-            None,
-        )
+
+        cancel_session(user_id)
 
         await message.reply_text(
-            "❌ Операцію скасовано.",
+            "❌ Скасовано.",
             reply_markup=MAIN_KEYBOARD,
         )
-
-        return
-
-    session = sessions.get(user_id)
-
-    if not session:
-        await message.reply_text(
-            "Оберіть дію.",
-            reply_markup=MAIN_KEYBOARD,
-        )
-
         return
 
     if text == "🚀 Опублікувати":
-        if not session["media"]:
-            await message.reply_text(
-                "Спочатку надішли фото або відео."
-            )
 
+        session = sessions.get(user_id)
+
+        if not session:
+
+            await message.reply_text(
+                "Спочатку створи оголошення.",
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
+
+        if not session["media"]:
+
+            await message.reply_text(
+                "Спочатку додай фото або відео."
+            )
             return
 
         if (
             not session["caption"]
             and session["mode"] != "add"
         ):
-            await message.reply_text(
-                "Потрібен опис автомобіля."
-            )
 
+            await message.reply_text(
+                "Додай опис до головного медіафайлу."
+            )
             return
 
         await message.reply_text(
@@ -2247,15 +2235,13 @@ async def message_handler(update, context):
         )
 
         try:
+
             result = await publish_listing(
                 context,
                 session,
             )
 
-            sessions.pop(
-                user_id,
-                None,
-            )
+            cancel_session(user_id)
 
             await message.reply_text(
                 result,
@@ -2263,82 +2249,301 @@ async def message_handler(update, context):
             )
 
         except Exception as e:
-            log.exception("Publication failed")
 
-            if session.get("published"):
-                sessions.pop(
-                    user_id,
-                    None,
-                )
+            log.exception(
+                "Помилка публікації."
+            )
 
-                await message.reply_text(
-                    "⚠️ Допис уже опубліковано, "
-                    "але виникла помилка збереження бази. "
-                    "Не публікуй повторно.\n"
-                    f"{e}",
-                    reply_markup=MAIN_KEYBOARD,
-                )
-
-            else:
-                await message.reply_text(
-                    f"❌ Помилка публікації:\n{e}",
-                    reply_markup=CREATE_KEYBOARD,
-                )
+            await message.reply_text(
+                f"❌ Помилка публікації:\n{e}\n\n"
+                "Перед повтором перевір канал.",
+                reply_markup=CREATE_KEYBOARD,
+            )
 
         return
 
-    if message.photo:
-        kind = "photo"
+    if user_id in sessions:
 
-        file_id = message.photo[-1].file_id
-
-    elif message.video:
-        kind = "video"
-
-        file_id = message.video.file_id
-
-    else:
         await message.reply_text(
-            "Надішли фото або відео з підписом."
+            "Текст потрібно додати в підпис "
+            "до головного фото або відео.",
+            reply_markup=CREATE_KEYBOARD,
         )
 
+    else:
+
+        await message.reply_text(
+            "Обери потрібну дію.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+
+
+# =========================================================
+# ОБРОБКА ФОТО ТА ВІДЕО
+# =========================================================
+
+async def media_handler(update, context):
+
+    if (
+        not update.message
+        or not update.effective_user
+        or update.effective_chat.type != "private"
+    ):
+        return
+
+    message = update.message
+    user_id = update.effective_user.id
+
+    if user_id not in ADMIN_IDS:
+
+        await customer_message(update, context)
+        return
+
+    if await handle_admin_reply(update, context):
+        return
+
+    session = sessions.get(user_id)
+
+    if not session:
+
+        try:
+
+            if await archive_forward(
+                message,
+                context.bot,
+            ):
+                return
+
+        except Exception as e:
+
+            await message.reply_text(
+                f"❌ Помилка перенесення: {e}"
+            )
+            return
+
+        await message.reply_text(
+            "Спочатку обери потрібну дію.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    if session.get("history_uploaded"):
+
+        await message.reply_text(
+            "Завантаження вже завершене. "
+            "Перевір публікацію."
+        )
         return
 
     if len(session["media"]) >= MAX_MEDIA:
-        await message.reply_text(
-            f"⚠️ Максимум {MAX_MEDIA} матеріалів."
-        )
 
+        await message.reply_text(
+            f"⚠️ Максимум {MAX_MEDIA} файлів."
+        )
+        return
+
+    if message.photo:
+
+        kind = "photo"
+        file_id = message.photo[-1].file_id
+
+    elif message.video:
+
+        kind = "video"
+        file_id = message.video.file_id
+
+    else:
         return
 
     if not session["media"]:
-        caption = (
-            message.caption or ""
-        ).strip()
+
+        caption = message.caption or ""
 
         if (
-            not caption
+            not caption.strip()
             and session["mode"] != "add"
         ):
+
             await message.reply_text(
                 "⚠️ До головного фото або відео "
-                "потрібно додати опис."
+                "потрібно додати опис.",
+                reply_markup=CREATE_KEYBOARD,
             )
-
             return
 
         session["caption"] = caption
+        session["media"].append((kind, file_id))
 
-    session["media"].append(
-        (kind, file_id)
-    )
+        await message.reply_text(
+            "✅ Головний матеріал додано.\n\n"
+            "Тепер надсилай додаткові фото та відео.\n\n"
+            "Коли все готово, натисни "
+            "«🚀 Опублікувати».",
+            reply_markup=CREATE_KEYBOARD,
+        )
+        return
+
+    session["media"].append((kind, file_id))
 
     count = len(session["media"])
 
     await message.reply_text(
-        f"✅ Додано: {count}/{MAX_MEDIA}",
+        f"✅ Додано {count}/{MAX_MEDIA}",
         reply_markup=CREATE_KEYBOARD,
     )
+
+
+async def other_message(update, context):
+
+    if (
+        not update.message
+        or not update.effective_user
+        or update.effective_chat.type != "private"
+    ):
+        return
+
+    if update.effective_user.id in ADMIN_IDS:
+
+        await handle_admin_reply(
+            update,
+            context,
+        )
+
+    else:
+
+        await customer_message(
+            update,
+            context,
+        )
+
+
+# =========================================================
+# ПОВТОРНЕ ВИДАЛЕННЯ
+# =========================================================
+
+async def retrydelete(update, context):
+
+    if (
+        update.effective_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
+        return
+
+    try:
+
+        data = await load_preps(context.bot)
+
+        removed = 0
+        failed = 0
+
+        for key, item in data.items():
+
+            if not key.isdigit():
+                continue
+
+            if not item.get("sold_post"):
+                continue
+
+            if not item.get("prep_delete_pending"):
+                continue
+
+            try:
+
+                await delete_channel_post(
+                    context.bot,
+                    PREP_CHANNEL_ID,
+                    item["prep_chat"],
+                    item["prep_message"],
+                )
+
+                item["prep_delete_pending"] = False
+
+                await save_preps(
+                    context.bot,
+                    data,
+                )
+
+                removed += 1
+
+            except Exception:
+
+                failed += 1
+
+                log.exception(
+                    "Помилка повторного видалення."
+                )
+
+        await update.message.reply_text(
+            f"✅ Видалено: {removed}\n"
+            f"❌ Не вдалося: {failed}"
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            f"❌ Помилка: {e}"
+        )
+
+
+# =========================================================
+# ЗАКРІПЛЕНІ КНОПКИ
+# =========================================================
+
+async def updatepin(update, context):
+
+    if (
+        update.effective_user.id not in ADMIN_IDS
+        or update.effective_chat.type != "private"
+    ):
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🚙 Готуємо до продажу",
+                url="https://t.me/yourbestauto_prepare",
+                api_kwargs={
+                    "style": "primary"
+                },
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🤝 Продані автомобілі",
+                url="https://t.me/YourBestAuto_SoldCars",
+                api_kwargs={
+                    "style": "success"
+                },
+            )
+        ],
+    ])
+
+    try:
+
+        await context.bot.edit_message_reply_markup(
+            chat_id="@yourbestauto1",
+            message_id=401,
+            reply_markup=keyboard,
+        )
+
+        await update.message.reply_text(
+            "✅ Кнопки оновлено."
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            f"❌ Помилка: {e}"
+        )
+
+
+async def chatid(update, context):
+
+    if update.message:
+
+        await update.message.reply_text(
+            f"Chat ID: {update.effective_chat.id}"
+        )
 
 
 # =========================================================
@@ -2346,14 +2551,10 @@ async def message_handler(update, context):
 # =========================================================
 
 def main():
+
     if not BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN не встановлено."
-        )
-
-    if not ADMIN_IDS:
-        raise RuntimeError(
-            "ADMIN_IDS не встановлено."
+            "BOT_TOKEN is empty"
         )
 
     threading.Thread(
@@ -2365,9 +2566,6 @@ def main():
         Application.builder()
         .token(BOT_TOKEN)
         .concurrent_updates(False)
-        .read_timeout(30)
-        .write_timeout(30)
-        .connect_timeout(30)
         .build()
     )
 
@@ -2407,16 +2605,9 @@ def main():
     )
 
     app.add_handler(
-        CommandHandler(
-            "updatebuttons",
-            updatebuttons,
-        )
-    )
-
-    app.add_handler(
-        CommandHandler(
-            "fix434",
-            fix434,
+        CallbackQueryHandler(
+            archive_callback,
+            pattern=r"^archive:",
         )
     )
 
@@ -2436,28 +2627,40 @@ def main():
 
     app.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE
-            & ~filters.COMMAND
-            & (
-                filters.TEXT
-                | filters.PHOTO
-                | filters.VIDEO
-                | filters.VOICE
+            filters.PHOTO
+            | filters.VIDEO,
+            media_handler,
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT
+            & ~filters.COMMAND,
+            text_handler,
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            (
+                filters.VOICE
                 | filters.VIDEO_NOTE
                 | filters.Document.ALL
                 | filters.AUDIO
                 | filters.Sticker.ALL
-            ),
-            message_handler,
+            )
+            & ~filters.COMMAND,
+            other_message,
         )
     )
 
     log.info(
-        "Your Best Auto Bot started - FIX434 VERSION"
+        "Your Best Auto Bot started"
     )
 
     app.run_polling(
-        allowed_updates=Update.ALL_TYPES,
+        allowed_updates=Update.ALL_TYPES
     )
 
 
