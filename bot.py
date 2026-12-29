@@ -1250,17 +1250,172 @@ async def prep_callback(update, context):
     await q.message.reply_text(f"{item['name']} — №{key}\n\n{prompt} Потім натисни «🚀 Опублікувати».", reply_markup=CREATE_KEYBOARD)
 
 
+PREP_TITLE = "⏳ АВТОМОБІЛЬ У ПРОЦЕСІ ПІДГОТОВКИ"
+OLD_PREP_TITLE = re.compile(
+    r"^[ \t]*(?:🚧|⏳|⌛|🛠|⚙|🔧)?\ufe0f?[ \t]*"
+    r"(?:АВТО|АВТОМОБІЛЬ)[ \t]+[УВ][ \t]+(?:ПРОЦЕСІ[ \t]+)?ПІДГОТОВ(?:ЦІ|КИ)[ \t]*$",
+    re.I,
+)
+
+
+def prep_title_edit(text, entities):
+    from copy import copy
+    old, sep, rest = text.partition("\n")
+    if old == PREP_TITLE or not OLD_PREP_TITLE.fullmatch(old):
+        return None
+    new = PREP_TITLE + sep + rest
+    if len(new) > 1024:
+        raise ValueError("підпис перевищить 1024 символи")
+    old_len = len(old.encode("utf-16-le")) // 2
+    delta = len(PREP_TITLE.encode("utf-16-le")) // 2 - old_len
+    result = []
+    for entity in entities or []:
+        part = copy(entity)
+        if part.offset >= old_len:
+            part.offset += delta
+        elif part.offset == 0 and part.length >= old_len:
+            part.length += delta
+        elif part.offset + part.length > old_len:
+            raise ValueError("нестандартне форматування заголовка")
+        else:
+            continue
+        result.append(part)
+    return new, result
+
+
+async def updateprep(update, context):
+    if (not update.message or update.effective_chat.type != "private"
+            or update.effective_user.id not in ADMIN_IDS):
+        return
+    msg, bot = update.message, context.bot
+    client = None
+    changed, skipped, failed = [], 0, []
+    dirty = False
+    try:
+        chat = await bot.get_chat(PREP_CHANNEL_ID)
+        if chat.type != "channel" or chat.id == (await bot.get_chat(CHANNEL_ID)).id or chat.id == (await bot.get_chat(SOLD_CHANNEL_ID)).id:
+            raise ValueError("Перевір PREP_CHANNEL_ID.")
+        data = await load_preps(bot)
+        records = {}
+        ids = set()
+        for key, item in data.items():
+            if key.isdigit() and item.get("prep_chat") == chat.id and item.get("prep_message"):
+                ids.add(int(item["prep_message"]))
+        for key, rec in listing_records(data).items():
+            if key.startswith("p_") and rec.get("chat") == chat.id and rec.get("message"):
+                mid = int(rec["message"])
+                ids.add(mid)
+                records[mid] = rec
+        if context.args:
+            ids = set()
+            for arg in context.args:
+                match = re.fullmatch(r"https://t\.me/([\w]+)/([1-9]\d*)/?", arg, re.I)
+                if not match or match[1].lower() != (chat.username or "").lower():
+                    raise ValueError("Надішли /updateprep і посилання саме з каналу підготовки.")
+                ids.add(int(match[2]))
+        if not ids:
+            await msg.reply_text("У базі немає дописів. Надішли /updateprep і посилання на допис.")
+            return
+        if TELEGRAM_API_ID and TELEGRAM_API_HASH and chat.username:
+            try:
+                from telethon import TelegramClient, utils
+                from telethon.sessions import MemorySession
+                from telethon.tl.functions.messages import EditMessageRequest
+                client = TelegramClient(MemorySession(), int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
+                await client.start(bot_token=BOT_TOKEN)
+                peer = await client.get_input_entity("@" + chat.username)
+                if utils.get_peer_id(peer) != chat.id:
+                    raise ValueError("Канал не збігається.")
+            except Exception:
+                log.warning("Using private preview for heading refresh", exc_info=True)
+                if client:
+                    await client.disconnect()
+                client = None
+        await msg.reply_text(f"Перевіряю дописи у підготовці ({len(ids)})." + (
+            "" if client else " Для читання актуальних підписів тимчасово пересилатиму дописи сюди."))
+        for mid in sorted(ids):
+            temp = None
+            rec = records.get(mid)
+            try:
+                if client:
+                    live = await client.get_messages(peer, ids=mid)
+                    if not live or not (live.video or live.photo):
+                        skipped += 1
+                        continue
+                    text = live.message or ""
+                    edit = prep_title_edit(text, live.entities)
+                    if edit:
+                        new, entities = edit
+                        await client(EditMessageRequest(peer=peer, id=mid, message=new,
+                            entities=entities, reply_markup=live.reply_markup,
+                            invert_media=getattr(live, "invert_media", None)))
+                else:
+                    temp = await bot.forward_message(chat_id=msg.chat_id, from_chat_id=chat.id,
+                        message_id=mid, disable_notification=True)
+                    text = temp.caption or ""
+                    edit = prep_title_edit(text, [])
+                    if edit:
+                        from types import SimpleNamespace
+                        from telegram import MessageEntity
+                        new, parts = prep_title_edit(text, [
+                            SimpleNamespace(**e.to_dict()) for e in temp.caption_entities or []])
+                        if not temp.reply_markup:
+                            raise ValueError("не вдалося перевірити кнопки")
+                        kwargs = {}
+                        if getattr(temp, "show_caption_above_media", False):
+                            kwargs["show_caption_above_media"] = True
+                        await bot.edit_message_caption(chat_id=chat.id, message_id=mid,
+                            caption=new, caption_entities=[MessageEntity.de_json(vars(p), bot) for p in parts],
+                            reply_markup=temp.reply_markup, **kwargs)
+                if edit:
+                    changed.append(mid)
+                    text = edit[0]
+                else:
+                    skipped += 1
+                if rec and text.partition("\n")[0] == PREP_TITLE and rec.get("caption") != text:
+                    rec.update(caption=text, parse_mode=None)
+                    dirty = True
+            except Exception as exc:
+                if "message to forward not found" in str(exc).lower():
+                    skipped += 1
+                else:
+                    failed.append(str(mid))
+                    log.exception("Preparation heading failed for %s", mid)
+            finally:
+                if temp:
+                    try:
+                        await bot.delete_message(chat_id=msg.chat_id, message_id=temp.message_id)
+                    except TelegramError:
+                        log.warning("Temporary private preview retained")
+                await asyncio.sleep(0.45 if client else 1.15)
+        report = f"Оновлено {len(changed)}. Пропущено {skipped}."
+        if failed:
+            report += "\nНе оновлено дописи № " + ", ".join(failed)[:2800]
+        if dirty:
+            try:
+                await save_preps(bot, data)
+            except Exception:
+                report += "\nНе вдалося синхронізувати базу. Повтори команду."
+        await msg.reply_text(report)
+    except Exception as exc:
+        log.exception("Preparation heading update failed")
+        await msg.reply_text(f"Оновлено {len(changed)}. Помилка: {exc}")
+    finally:
+        if client:
+            await client.disconnect()
+
+
 async def publish_preparation(context, session):
     data = await load_preps(context.bot)
     mode = session["mode"]
     if mode == "prep":
-        if len("🚧 АВТО У ПІДГОТОВЦІ\n\n" + session["caption"]) > 1024:
+        if len(PREP_TITLE + "\n\n" + session["caption"]) > 1024:
             raise RuntimeError("Скороти опис до 1024 символів разом із заголовком.")
         topic = await create_history_topic(context, session["caption"])
         await upload_media_to_topic(context, topic["topic_id"], session["media"])
         kind, file_id = session["media"][0]
         send = context.bot.send_photo if kind == "photo" else context.bot.send_video
-        caption = "🚧 АВТО У ПІДГОТОВЦІ\n\n" + session["caption"]
+        caption = PREP_TITLE + "\n\n" + session["caption"]
         token = f"p_{topic['topic_id']}"
         post = await send(chat_id=PREP_CHANNEL_ID, **{kind: file_id}, caption=caption,
                           reply_markup=await listing_keyboard(context.bot, topic["history_url"], token))
@@ -1822,6 +1977,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("initdb", initdb))
+    app.add_handler(CommandHandler("updateprep", updateprep))
     app.add_handler(CommandHandler("updatepin", updatepin))
     app.add_handler(CommandHandler("retrydelete", retrydelete))
     app.add_handler(CallbackQueryHandler(archive_callback, pattern=r"^archive:"))
