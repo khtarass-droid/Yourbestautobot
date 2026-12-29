@@ -1559,8 +1559,8 @@ _AMOUNT = r"(?:\d{1,3}(?:[ .,'’\u00a0\u202f]\d{3})+|\d+)(?:[.,]\d{1,2})?"
 _CURRENCY = r"(?:USD|EUR|UAH|грн\.?|дол(?:ар(?:ів|и)?)?\.?|євро|[$€₴])"
 _LABEL = r"(?:ціна|вартість|price)(?:\s+(?:авто(?:мобіля)?|продажу))?\s*[:=—–-]?\s*"
 _MONEY = re.compile(
-    rf"(?:[💰💵💲🤑🏷🔥️]+\s*)?(?:{_LABEL})?(?:{_CURRENCY}\s*{_AMOUNT}(?:\s*{_CURRENCY})?|{_AMOUNT}\s*{_CURRENCY})"
-    rf"|(?:[💰💵💲🏷️]+\s*|{_LABEL}){_AMOUNT}", re.I)
+    rf"(?:[💰💵💲🤑🏷🔥]+️?\s*)?(?:{_LABEL})?(?:{_CURRENCY}\s*{_AMOUNT}(?:\s*{_CURRENCY})?|{_AMOUNT}\s*{_CURRENCY})"
+    rf"|(?:[💰💵💲🏷]+️?\s*|{_LABEL}){_AMOUNT}", re.I)
 
 
 def archive_caption(caption):
@@ -1570,6 +1570,23 @@ def archive_caption(caption):
     for line in head.splitlines():
         bold = line.startswith("<b>") and line.endswith("</b>")
         raw = line[3:-4] if bold else line
+        visible = html.unescape(re.sub(r"<[^>]*>", "", raw))
+        visible = re.sub(r"[\u200b-\u200f\ufeff\ufe0f]", "", visible)
+        # A separate price/status row can contain several prices or no digits.
+        if re.match(r"^\s*[💰💵💲🤑]\s*", visible) and (
+            _MONEY.search(visible) or re.search(r"під\s+завдатком|[$€₴]", visible, re.I)
+        ):
+            continue
+        if re.search(r"\bпід\s+завдатком\b", visible, re.I):
+            raw = re.sub(r"\bпід\s+завдатком\b", "", visible, flags=re.I)
+            raw = raw.strip(" \t|•:–—-,💰💵💲️🔒✅❗")
+            if not raw or re.fullmatch(r"[\W_]*(?:USD|UAH|EUR|грн)?[\W_]*", raw, re.I):
+                continue
+            raw = html.escape(raw)
+            if not _MONEY.search(raw):
+                raw = raw.strip(" \t|•:–—-,💰💵💲️$€₴")
+                clean.append(f"<b>{raw}</b>" if bold else raw)
+                continue
         # Keep a model year before a dollar-prefixed price.
         raw = re.sub(r"\b((?:19|20)\d{2})\s+([$€₴])(?=\s*\d)", r"\1 | \2", raw)
         if not _MONEY.search(raw):
@@ -1642,8 +1659,8 @@ async def archive_preview(message, bot, key, rec):
     send = bot.send_video if kind == "video" else bot.send_photo
     await send(chat_id=message.chat_id, **{kind: rec["file"]}, caption=caption, parse_mode="HTML",
                reply_markup=archive_history(rec))
-    await message.reply_text(f"Перевір опис і чи прибрано ціну. Опублікувати цей варіант у «Продані авто» "
-        f"й видалити оригінал?\n{telegram_post_url(CHANNEL_ID, rec['message'])}",
+    await message.reply_text(
+        "Перенести оголошення з відео або фото вище у «Продані авто» й видалити оригінал?",
         reply_markup=archive_keys([("✅ Перенести", f"go:{key}:{rec['message']}"), ("❌ Скасувати", "cancel")]))
 
 
