@@ -123,7 +123,7 @@ def telegram_post_url(chat_id, message_id):
     return None
 
 
-async def reply_with_prep_card(message, bot, key, item):
+async def reply_with_prep_card(message, bot, key, item, record=None):
     title = f"{item['name']} — №{key}"
     rows = [
         [InlineKeyboardButton("➕ Додати матеріали", callback_data=f"prep:add:{key}")],
@@ -136,10 +136,24 @@ async def reply_with_prep_card(message, bot, key, item):
     if prep_chat and prep_message:
         try:
             await bot.copy_message(chat_id=message.chat_id, from_chat_id=prep_chat,
-                message_id=prep_message, caption=title, reply_markup=InlineKeyboardMarkup(rows))
+                message_id=prep_message, reply_markup=InlineKeyboardMarkup(rows))
             return
         except TelegramError:
             log.warning("Could not copy preparation preview for %s", key, exc_info=True)
+    # Use the saved description only if Telegram cannot copy the live post.
+    if (record and record.get("caption") and record.get("chat") == prep_chat
+            and record.get("message") == prep_message):
+        title = record["caption"]
+        kind = record.get("kind")
+        if kind in ("photo", "video") and record.get("file"):
+            send = bot.send_video if kind == "video" else bot.send_photo
+            try:
+                await send(chat_id=message.chat_id, **{kind: record["file"]},
+                           caption=title, parse_mode=record.get("parse_mode"),
+                           reply_markup=InlineKeyboardMarkup(rows))
+                return
+            except TelegramError:
+                log.warning("Could not send saved preparation media for %s", key)
     prep_url = telegram_post_url(prep_chat, prep_message)
     if prep_url:
         rows.insert(0, [InlineKeyboardButton("🔎 Відкрити допис", url=prep_url)])
@@ -615,7 +629,7 @@ async def text_handler(
             await update.message.reply_text("Немає авто у підготовці.")
             return
         for k, v in active:
-            await reply_with_prep_card(update.message, context.bot, k, v)
+            await reply_with_prep_card(update.message, context.bot, k, v, listing_records(data).get(f"p_{k}"))
         return
 
     if text == "🚘 Нове оголошення":
