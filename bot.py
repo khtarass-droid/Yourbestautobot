@@ -1250,7 +1250,7 @@ async def prep_callback(update, context):
     await q.message.reply_text(f"{item['name']} — №{key}\n\n{prompt} Потім натисни «🚀 Опублікувати».", reply_markup=CREATE_KEYBOARD)
 
 
-PREP_TITLE = "⏳ АВТОМОБІЛЬ У ПРОЦЕСІ ПІДГОТОВКИ"
+PREP_TITLE = "⏳ У ПРОЦЕСІ ПІДГОТОВКИ"
 OLD_PREP_TITLE = re.compile(
     r"^[ \t]*(?:🚧|⏳|⌛|🛠|⚙|🔧)?\ufe0f?[ \t]*"
     r"(?:АВТО|АВТОМОБІЛЬ)[ \t]+[УВ][ \t]+(?:ПРОЦЕСІ[ \t]+)?ПІДГОТОВ(?:ЦІ|КИ)[ \t]*$",
