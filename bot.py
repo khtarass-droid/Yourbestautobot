@@ -47,7 +47,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("YourBestAuto")
 
 
+# =========================================================
 # НАЛАШТУВАННЯ
+# =========================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
@@ -120,7 +122,9 @@ PREP_SCAN_LIMIT = 13
 sessions = {}
 
 
+# =========================================================
 # КЛАВІАТУРА
+# =========================================================
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -140,7 +144,9 @@ CREATE_KEYBOARD = ReplyKeyboardMarkup(
 )
 
 
-# ПЕРЕВІРКА АДМІНІСТРАТОРА
+# =========================================================
+# АДМІНІСТРАТОР
+# =========================================================
 
 def is_admin(update):
     return bool(
@@ -158,7 +164,9 @@ def inbox_admin():
         if recipient in ADMIN_IDS:
             return recipient
 
-        raise RuntimeError("Перевір INBOX_ADMIN_ID.")
+        raise RuntimeError(
+            "Перевір INBOX_ADMIN_ID."
+        )
 
     if len(ADMIN_IDS) == 1:
         return next(iter(ADMIN_IDS))
@@ -168,20 +176,29 @@ def inbox_admin():
     )
 
 
+# =========================================================
 # БАЗА ДАНИХ
+# =========================================================
 
 async def load_preps(bot):
     if not DB_CHANNEL_ID:
-        raise RuntimeError("Перевір DB_CHANNEL_ID.")
+        raise RuntimeError(
+            "Перевір DB_CHANNEL_ID."
+        )
 
     chat = await bot.get_chat(DB_CHANNEL_ID)
+
     pinned = chat.pinned_message
 
     if not pinned:
-        raise RuntimeError("База не закріплена.")
+        raise RuntimeError(
+            "База не закріплена."
+        )
 
     if pinned.caption != DB_MARKER or not pinned.document:
-        raise RuntimeError("Неправильне повідомлення бази.")
+        raise RuntimeError(
+            "Неправильне повідомлення бази."
+        )
 
     file = await bot.get_file(
         pinned.document.file_id
@@ -194,20 +211,27 @@ async def load_preps(bot):
     )
 
     if not isinstance(data, dict):
-        raise RuntimeError("Помилка структури бази.")
+        raise RuntimeError(
+            "Помилка структури бази."
+        )
 
     return data
 
 
 async def save_preps(bot, data):
     chat = await bot.get_chat(DB_CHANNEL_ID)
+
     pinned = chat.pinned_message
 
     if not pinned or not pinned.document:
-        raise RuntimeError("База недоступна.")
+        raise RuntimeError(
+            "База недоступна."
+        )
 
     if pinned.caption != DB_MARKER:
-        raise RuntimeError("Збереження скасовано.")
+        raise RuntimeError(
+            "Збереження скасовано."
+        )
 
     payload = BytesIO(
         json.dumps(
@@ -227,6 +251,9 @@ async def save_preps(bot, data):
             ),
             caption=DB_MARKER,
         ),
+        read_timeout=30,
+        write_timeout=30,
+        connect_timeout=30,
     )
 
 
@@ -282,13 +309,20 @@ async def initdb(update, context):
         )
 
 
+# =========================================================
 # WEB SERVER RENDER
+# =========================================================
 
 class HealthHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-type", "text/plain")
+
+        self.send_header(
+            "Content-type",
+            "text/plain",
+        )
+
         self.end_headers()
 
         self.wfile.write(
@@ -300,7 +334,9 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def run_web_server():
-    port = int(os.getenv("PORT", "10000"))
+    port = int(
+        os.getenv("PORT", "10000")
+    )
 
     server = HTTPServer(
         ("0.0.0.0", port),
@@ -310,10 +346,13 @@ def run_web_server():
     server.serve_forever()
 
 
-# ФОРМАТУВАННЯ ОГОЛОШЕННЯ
+# =========================================================
+# ФОРМАТУВАННЯ ОГОЛОШЕНЬ
+# =========================================================
 
 def format_user_caption(caption):
     lines = []
+
     first = True
 
     for line in caption.splitlines():
@@ -370,7 +409,9 @@ def make_topic_name(caption):
     return lines[0][:120]
 
 
+# =========================================================
 # ІСТОРІЯ АВТОМОБІЛЯ
+# =========================================================
 
 async def create_history_topic(context, caption):
     name = make_topic_name(caption)
@@ -431,7 +472,9 @@ async def upload_media_to_topic(
             )
 
             index += 1
+
             await asyncio.sleep(0.5)
+
             continue
 
         batch = media[
@@ -456,6 +499,8 @@ async def upload_media_to_topic(
                 chat_id=HISTORY_CHAT_ID,
                 message_thread_id=topic_id,
                 media=group,
+                read_timeout=60,
+                write_timeout=60,
             )
 
         index += len(batch)
@@ -463,7 +508,9 @@ async def upload_media_to_topic(
         await asyncio.sleep(1)
 
 
-# КНОПКИ ОГОЛОШЕНЬ
+# =========================================================
+# КНОПКИ ОГОЛОШЕННЯ
+# =========================================================
 
 async def listing_keyboard(
     bot,
@@ -506,7 +553,10 @@ def register_listing(
     parse_mode,
     topic,
 ):
-    listings = data.setdefault("_listings", {})
+    listings = data.setdefault(
+        "_listings",
+        {},
+    )
 
     listings[token] = {
         "chat": posted.chat_id,
@@ -520,7 +570,9 @@ def register_listing(
     }
 
 
-# ПУБЛІКАЦІЯ ОГОЛОШЕННЯ
+# =========================================================
+# ПУБЛІКАЦІЯ
+# =========================================================
 
 async def publish_listing(context, session):
     bot = context.bot
@@ -528,7 +580,9 @@ async def publish_listing(context, session):
     data = await load_preps(bot)
 
     mode = session["mode"]
+
     media = session["media"]
+
     caption = session["caption"]
 
     inbox_admin()
@@ -558,7 +612,9 @@ async def publish_listing(context, session):
         topic = None
 
     else:
-        raise RuntimeError("Невідомий режим.")
+        raise RuntimeError(
+            "Невідомий режим."
+        )
 
     if mode == "prep":
         final_caption = (
@@ -567,11 +623,14 @@ async def publish_listing(context, session):
         )
 
         target = PREP_CHANNEL_ID
+
         parse_mode = None
 
     else:
         final_caption = build_caption(caption)
+
         target = CHANNEL_ID
+
         parse_mode = "HTML"
 
     if len(final_caption) > 1024:
@@ -618,6 +677,8 @@ async def publish_listing(context, session):
         caption=final_caption,
         parse_mode=parse_mode,
         reply_markup=keyboard,
+        read_timeout=60,
+        write_timeout=60,
     )
 
     session["published"] = True
@@ -658,12 +719,16 @@ async def publish_listing(context, session):
         )
 
     item["sold_post"] = posted.message_id
+
     item["prep_delete_pending"] = True
 
     await save_preps(bot, data)
 
     try:
-        await delete_preparation_post(bot, item)
+        await delete_preparation_post(
+            bot,
+            item,
+        )
 
     except Exception:
         log.exception("Preparation deletion failed")
@@ -695,13 +760,39 @@ async def publish_listing(context, session):
     )
 
 
-# ВИДАЛЕННЯ СТАРИХ ОГОЛОШЕНЬ
+# =========================================================
+# TELETHON
+# =========================================================
+
+def create_telethon_client():
+    from telethon import TelegramClient
+
+    from telethon.sessions import MemorySession
+
+    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        raise RuntimeError(
+            "Не налаштовано Telegram API."
+        )
+
+    return TelegramClient(
+        MemorySession(),
+        int(TELEGRAM_API_ID),
+        TELEGRAM_API_HASH,
+    )
+
+
+# =========================================================
+# АВТОМАТИЧНЕ ВИДАЛЕННЯ
+# =========================================================
 
 async def delete_preparation_post(bot, item):
     chat_id = int(item["prep_chat"])
+
     message_id = int(item["prep_message"])
 
-    chat = await bot.get_chat(PREP_CHANNEL_ID)
+    chat = await bot.get_chat(
+        PREP_CHANNEL_ID
+    )
 
     if chat.id != chat_id:
         raise RuntimeError(
@@ -709,17 +800,20 @@ async def delete_preparation_post(bot, item):
         )
 
     if chat.type != "channel":
-        raise RuntimeError("Неправильний тип каналу.")
+        raise RuntimeError(
+            "Неправильний тип каналу."
+        )
 
     if not item.get("sold_post"):
         raise RuntimeError(
-            "Продаж ще не опубліковано."
+            "Продаж ще не опублікований."
         )
 
     try:
         deleted = await bot.delete_message(
             chat_id=chat_id,
             message_id=message_id,
+            read_timeout=30,
         )
 
         if deleted:
@@ -728,29 +822,23 @@ async def delete_preparation_post(bot, item):
     except TelegramError:
         log.warning("Trying Telethon deletion")
 
-    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        raise RuntimeError(
-            "Не налаштовано Telegram API."
-        )
-
-    from telethon import TelegramClient, utils
-    from telethon.sessions import MemorySession
+    from telethon import utils
 
     from telethon.tl.functions.channels import (
         DeleteMessagesRequest,
     )
 
     if not chat.username:
-        raise RuntimeError("Канал не має username.")
+        raise RuntimeError(
+            "Канал не має username."
+        )
 
-    client = TelegramClient(
-        MemorySession(),
-        int(TELEGRAM_API_ID),
-        TELEGRAM_API_HASH,
-    )
+    client = create_telethon_client()
 
     try:
-        await client.start(bot_token=BOT_TOKEN)
+        await client.start(
+            bot_token=BOT_TOKEN
+        )
 
         peer = await client.get_input_entity(
             "@" + chat.username
@@ -795,6 +883,7 @@ async def retrydelete(update, context):
         data = await load_preps(context.bot)
 
         removed = 0
+
         failed = 0
 
         for key, item in data.items():
@@ -815,12 +904,16 @@ async def retrydelete(update, context):
 
                 item["prep_delete_pending"] = False
 
-                await save_preps(context.bot, data)
+                await save_preps(
+                    context.bot,
+                    data,
+                )
 
                 removed += 1
 
             except Exception:
                 failed += 1
+
                 log.exception("Retry failed")
 
         await update.message.reply_text(
@@ -834,7 +927,197 @@ async def retrydelete(update, context):
         )
 
 
-# ПРИВАТНІ ЗВЕРНЕННЯ ПОКУПЦІВ
+# =========================================================
+# ВІДНОВЛЕННЯ ОГОЛОШЕННЯ №434
+# =========================================================
+
+async def fix434(update, context):
+    if not is_admin(update):
+        return
+
+    bot = context.bot
+
+    msg = update.message
+
+    await msg.reply_text(
+        "⏳ Відновлюю оголошення №434..."
+    )
+
+    client = None
+
+    try:
+        from telethon import utils
+
+        data = await load_preps(bot)
+
+        client = create_telethon_client()
+
+        await client.start(
+            bot_token=BOT_TOKEN
+        )
+
+        peer = await client.get_input_entity(
+            "@yourbestauto1"
+        )
+
+        chat = await bot.get_chat(
+            CHANNEL_ID
+        )
+
+        if utils.get_peer_id(peer) != chat.id:
+            raise RuntimeError(
+                "Неправильний канал."
+            )
+
+        post = await client.get_messages(
+            peer,
+            ids=434,
+        )
+
+        if not post:
+            raise RuntimeError(
+                "Допис №434 відсутній."
+            )
+
+        token = None
+
+        history_url = None
+
+        me = await bot.get_me()
+
+        for row in post.buttons or []:
+            for button in row:
+                url = button.url or ""
+
+                match = re.fullmatch(
+                    r"https://t\.me/"
+                    + re.escape(me.username)
+                    + r"\?start=(s_[0-9]+)",
+                    url,
+                    re.I,
+                )
+
+                if match:
+                    token = match[1]
+
+                if url.lower().startswith(
+                    "https://t.me/"
+                    + HISTORY_USERNAME.lower()
+                    + "/"
+                ):
+                    history_url = url
+
+        if not token or not history_url:
+            raise RuntimeError(
+                "Не знайдено потрібних кнопок."
+            )
+
+        topic_id = int(token[2:])
+
+        history_id = history_url.rstrip("/").split("/")[-1]
+
+        if history_id != str(topic_id):
+            raise RuntimeError(
+                "Ідентифікатори не збігаються."
+            )
+
+        listings = data.setdefault(
+            "_listings",
+            {},
+        )
+
+        old = listings.get(token)
+
+        if old and (
+            old.get("message") != 434
+            or old.get("chat") != chat.id
+        ):
+            raise RuntimeError(
+                "Цей ID належить іншому авто."
+            )
+
+        forwarded = await bot.forward_message(
+            chat_id=update.effective_user.id,
+            from_chat_id=chat.id,
+            message_id=434,
+            read_timeout=60,
+            connect_timeout=30,
+        )
+
+        if forwarded.video:
+            kind = "video"
+
+            file_id = forwarded.video.file_id
+
+        elif forwarded.photo:
+            kind = "photo"
+
+            file_id = forwarded.photo[-1].file_id
+
+        else:
+            raise RuntimeError(
+                "Немає відео або фото."
+            )
+
+        record = {
+            "chat": chat.id,
+            "message": 434,
+            "kind": kind,
+            "file": file_id,
+            "caption": forwarded.caption_html or "",
+            "parse_mode": "HTML",
+            "name": make_topic_name(
+                forwarded.caption or ""
+            ),
+            "topic": topic_id,
+        }
+
+        if old != record:
+            listings[token] = record
+
+            await save_preps(
+                bot,
+                data,
+            )
+
+        check = await load_preps(bot)
+
+        saved = check.get(
+            "_listings",
+            {},
+        ).get(token)
+
+        if saved != record:
+            raise RuntimeError(
+                "Запис не підтверджено."
+            )
+
+        await msg.reply_text(
+            "✅ ОГОЛОШЕННЯ №434 ВІДНОВЛЕНО\n\n"
+            f"🚘 {record['name']}\n"
+            f"📂 ID історії: {topic_id}\n"
+            f"🔗 ID прив'язки: {token}\n\n"
+            "✅ Відео або фото знайдено.\n"
+            "✅ Опис збережено.\n"
+            "✅ Запис у базі перевірено."
+        )
+
+    except Exception as e:
+        log.exception("Fix434 failed")
+
+        await msg.reply_text(
+            "❌ Помилка відновлення №434\n"
+            f"{type(e).__name__}: {e}"
+        )
+
+    finally:
+        if client is not None:
+            await client.disconnect()
+
+
+# =========================================================
+# ПРИВАТНІ ЗВЕРНЕННЯ
+# =========================================================
 
 async def show_listing(
     bot,
@@ -848,12 +1131,14 @@ async def show_listing(
                 chat_id=recipient,
                 from_chat_id=record["chat"],
                 message_id=record["message"],
+                read_timeout=30,
             )
 
         return await bot.copy_message(
             chat_id=recipient,
             from_chat_id=record["chat"],
             message_id=record["message"],
+            read_timeout=30,
         )
 
     except TelegramError:
@@ -873,11 +1158,17 @@ async def show_listing(
             **{kind: record["file"]},
             caption=record["caption"],
             parse_mode=record.get("parse_mode"),
+            read_timeout=30,
         )
 
 
-async def start_customer(update, context, token):
+async def start_customer(
+    update,
+    context,
+    token,
+):
     user = update.effective_user
+
     message = update.message
 
     try:
@@ -885,7 +1176,10 @@ async def start_customer(update, context, token):
 
         data = await load_preps(context.bot)
 
-        listings = data.get("_listings", {})
+        listings = data.get(
+            "_listings",
+            {},
+        )
 
         record = listings.get(token)
 
@@ -897,10 +1191,12 @@ async def start_customer(update, context, token):
 
         if token.startswith("p_"):
             key = token[2:]
+
             item = data.get(key, {})
 
             if item.get("sold_post"):
                 token = f"s_{key}"
+
                 record = listings.get(token)
 
                 if not record:
@@ -924,7 +1220,10 @@ async def start_customer(update, context, token):
         if customers.get(str(user.id)) != token:
             customers[str(user.id)] = token
 
-            await save_preps(context.bot, data)
+            await save_preps(
+                context.bot,
+                data,
+            )
 
         await message.reply_text(
             "Вітаємо у Your Best Auto! 🚘\n\n"
@@ -944,19 +1243,23 @@ async def start_customer(update, context, token):
 
 async def customer_message(update, context):
     user = update.effective_user
+
     message = update.message
+
     bot = context.bot
 
     try:
         data = await load_preps(bot)
 
-        token = data.get("_customers", {}).get(
-            str(user.id)
-        )
+        token = data.get(
+            "_customers",
+            {},
+        ).get(str(user.id))
 
-        record = data.get("_listings", {}).get(
-            token
-        )
+        record = data.get(
+            "_listings",
+            {},
+        ).get(token)
 
         if not record:
             await message.reply_text(
@@ -996,7 +1299,11 @@ async def customer_message(update, context):
             ]
         )
 
-        text = header + "💬 " + (message.text or "")
+        text = (
+            header
+            + "💬 "
+            + (message.text or "")
+        )
 
         if (
             message.text
@@ -1012,7 +1319,10 @@ async def customer_message(update, context):
         else:
             await bot.send_message(
                 chat_id=recipient,
-                text=header + "📎 Повідомлення нижче.",
+                text=(
+                    header
+                    + "📎 Повідомлення нижче."
+                ),
                 reply_markup=keyboard,
             )
 
@@ -1051,9 +1361,10 @@ async def inbox_reply(update, context):
     try:
         data = await load_preps(context.bot)
 
-        record = data.get("_listings", {}).get(
-            token
-        )
+        record = data.get(
+            "_listings",
+            {},
+        ).get(token)
 
         if not record:
             await q.message.reply_text(
@@ -1106,9 +1417,10 @@ async def handle_admin_reply(update, context):
     try:
         data = await load_preps(context.bot)
 
-        record = data.get("_listings", {}).get(
-            token
-        )
+        record = data.get(
+            "_listings",
+            {},
+        ).get(token)
 
         if not record:
             raise RuntimeError(
@@ -1159,7 +1471,9 @@ async def handle_admin_reply(update, context):
     return True
 
 
-# СПИСОК АВТО У ПІДГОТОВЦІ
+# =========================================================
+# АВТО У ПІДГОТОВЦІ
+# =========================================================
 
 async def reply_with_prep_card(
     message,
@@ -1208,6 +1522,7 @@ async def reply_with_prep_card(
             message_id=item["prep_message"],
             caption=title,
             reply_markup=keyboard,
+            read_timeout=30,
         )
 
     except TelegramError:
@@ -1231,6 +1546,7 @@ async def prep_callback(update, context):
 
     try:
         data = await load_preps(context.bot)
+
         item = data.get(key)
 
     except Exception:
@@ -1274,7 +1590,9 @@ async def prep_callback(update, context):
     )
 
 
+# =========================================================
 # ПОШУК СТАРИХ ОГОЛОШЕНЬ
+# =========================================================
 
 def old_ad(m, tag, data):
     if not m:
@@ -1343,7 +1661,10 @@ def old_ad(m, tag, data):
 
     token = tag + "_" + key
 
-    old = data.get("_listings", {}).get(token)
+    old = data.get(
+        "_listings",
+        {},
+    ).get(token)
 
     if old:
         if old["chat"] != m.chat_id:
@@ -1355,13 +1676,16 @@ def old_ad(m, tag, data):
     return token, button.url
 
 
-# ОНОВЛЕННЯ КНОПОК СТАРИХ ОГОЛОШЕНЬ
+# =========================================================
+# ОНОВЛЕННЯ КНОПОК
+# =========================================================
 
 async def updatebuttons(update, context):
     if not is_admin(update):
         return
 
     bot = context.bot
+
     message = update.message
 
     apply = context.args == ["apply"]
@@ -1372,25 +1696,9 @@ async def updatebuttons(update, context):
         )
         return
 
-    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        await message.reply_text(
-            "❌ Не налаштовано Telegram API."
-        )
-        return
-
     if apply and "buttons_preview" not in context.user_data:
         await message.reply_text(
             "Спочатку виконай /updatebuttons"
-        )
-        return
-
-    try:
-        from telethon import TelegramClient, utils
-        from telethon.sessions import MemorySession
-
-    except ImportError:
-        await message.reply_text(
-            "❌ Бібліотеку Telethon не встановлено."
         )
         return
 
@@ -1401,17 +1709,17 @@ async def updatebuttons(update, context):
     client = None
 
     try:
+        from telethon import utils
+
         inbox_admin()
 
         data = await load_preps(bot)
 
-        client = TelegramClient(
-            MemorySession(),
-            int(TELEGRAM_API_ID),
-            TELEGRAM_API_HASH,
-        )
+        client = create_telethon_client()
 
-        await client.start(bot_token=BOT_TOKEN)
+        await client.start(
+            bot_token=BOT_TOKEN
+        )
 
         channels = [
             (
@@ -1435,7 +1743,7 @@ async def updatebuttons(update, context):
 
             if (chat.username or "").lower() != username:
                 raise RuntimeError(
-                    "Неправильно налаштований канал."
+                    "Неправильний канал."
                 )
 
             peer = await client.get_input_entity(
@@ -1447,11 +1755,18 @@ async def updatebuttons(update, context):
                     "Не збігається ID каналу."
                 )
 
-            for start_id in range(1, limit + 1, 50):
+            for start_id in range(
+                1,
+                limit + 1,
+                50,
+            ):
                 ids = list(
                     range(
                         start_id,
-                        min(start_id + 50, limit + 1),
+                        min(
+                            start_id + 50,
+                            limit + 1,
+                        ),
                     )
                 )
 
@@ -1461,7 +1776,11 @@ async def updatebuttons(update, context):
                 )
 
                 for m in messages:
-                    result = old_ad(m, tag, data)
+                    result = old_ad(
+                        m,
+                        tag,
+                        data,
+                    )
 
                     if result:
                         token, url = result
@@ -1522,6 +1841,7 @@ async def updatebuttons(update, context):
                 )
 
             await message.reply_text(report)
+
             return
 
         previous = context.user_data.pop(
@@ -1547,6 +1867,7 @@ async def updatebuttons(update, context):
         )
 
         updated = 0
+
         errors = []
 
         for tag, chat_id, mid, token, url in candidates:
@@ -1561,6 +1882,9 @@ async def updatebuttons(update, context):
                     chat_id=chat_id,
                     message_id=mid,
                     reply_markup=keyboard,
+                    read_timeout=60,
+                    write_timeout=30,
+                    connect_timeout=30,
                 )
 
             except TelegramError as e:
@@ -1574,16 +1898,19 @@ async def updatebuttons(update, context):
                     e,
                 )
 
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.5)
+
                 continue
 
             try:
                 if edited.video:
                     kind = "video"
+
                     file_id = edited.video.file_id
 
                 elif edited.photo:
                     kind = "photo"
+
                     file_id = edited.photo[-1].file_id
 
                 else:
@@ -1619,7 +1946,10 @@ async def updatebuttons(update, context):
                     topic,
                 )
 
-                await save_preps(bot, data)
+                await save_preps(
+                    bot,
+                    data,
+                )
 
                 updated += 1
 
@@ -1627,8 +1957,6 @@ async def updatebuttons(update, context):
                 log.exception(
                     "Database update failed"
                 )
-
-                rollback_ok = False
 
                 try:
                     await bot.edit_message_reply_markup(
@@ -1644,31 +1972,24 @@ async def updatebuttons(update, context):
                                 ]
                             ]
                         ),
+                        read_timeout=30,
                     )
-
-                    rollback_ok = True
 
                 except TelegramError:
                     log.exception(
                         "Button rollback failed"
                     )
 
-                status = (
-                    "Попередню кнопку відновлено."
-                    if rollback_ok
-                    else "Перевір кнопки вручну."
-                )
-
                 await message.reply_text(
                     "⚠️ Помилка збереження бази.\n"
-                    f"Допис №{mid}.\n"
-                    f"{status}\n"
+                    f"Перевір допис №{mid}.\n"
                     f"Оновлено: {updated}.\n"
                     "Оновлення зупинено."
                 )
+
                 return
 
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(1.5)
 
         report = (
             "✅ ОНОВЛЕННЯ ЗАВЕРШЕНО\n\n"
@@ -1696,7 +2017,9 @@ async def updatebuttons(update, context):
             await client.disconnect()
 
 
+# =========================================================
 # КОМАНДИ БОТА
+# =========================================================
 
 async def start(update, context):
     if not update.message:
@@ -1710,6 +2033,7 @@ async def start(update, context):
             "🚘 Your Best Auto\n\nОберіть дію.",
             reply_markup=MAIN_KEYBOARD,
         )
+
         return
 
     if context.args and re.fullmatch(
@@ -1721,6 +2045,7 @@ async def start(update, context):
             context,
             context.args[0],
         )
+
         return
 
     await update.message.reply_text(
@@ -1766,6 +2091,7 @@ async def updatepin(update, context):
             chat_id="@yourbestauto1",
             message_id=401,
             reply_markup=keyboard,
+            read_timeout=30,
         )
 
         await update.message.reply_text(
@@ -1778,7 +2104,9 @@ async def updatepin(update, context):
         )
 
 
+# =========================================================
 # ОБРОБКА ПОВІДОМЛЕНЬ
+# =========================================================
 
 async def message_handler(update, context):
     if not update.message:
@@ -1791,16 +2119,26 @@ async def message_handler(update, context):
         return
 
     message = update.message
+
     user_id = update.effective_user.id
 
     if not is_admin(update):
-        await customer_message(update, context)
+        await customer_message(
+            update,
+            context,
+        )
+
         return
 
-    if await handle_admin_reply(update, context):
+    if await handle_admin_reply(
+        update,
+        context,
+    ):
         return
 
-    text = (message.text or "").strip()
+    text = (
+        message.text or ""
+    ).strip()
 
     if text in (
         "🚘 Нове оголошення",
@@ -1830,7 +2168,9 @@ async def message_handler(update, context):
 
     if text == "📋 Авто у підготовці":
         try:
-            data = await load_preps(context.bot)
+            data = await load_preps(
+                context.bot
+            )
 
             active = [
                 (k, v)
@@ -1843,6 +2183,7 @@ async def message_handler(update, context):
                 await message.reply_text(
                     "Немає авто у підготовці."
                 )
+
                 return
 
             for key, item in active:
@@ -1861,7 +2202,10 @@ async def message_handler(update, context):
         return
 
     if text == "❌ Скасувати":
-        sessions.pop(user_id, None)
+        sessions.pop(
+            user_id,
+            None,
+        )
 
         await message.reply_text(
             "❌ Операцію скасовано.",
@@ -1877,6 +2221,7 @@ async def message_handler(update, context):
             "Оберіть дію.",
             reply_markup=MAIN_KEYBOARD,
         )
+
         return
 
     if text == "🚀 Опублікувати":
@@ -1884,6 +2229,7 @@ async def message_handler(update, context):
             await message.reply_text(
                 "Спочатку надішли фото або відео."
             )
+
             return
 
         if (
@@ -1893,6 +2239,7 @@ async def message_handler(update, context):
             await message.reply_text(
                 "Потрібен опис автомобіля."
             )
+
             return
 
         await message.reply_text(
@@ -1905,7 +2252,10 @@ async def message_handler(update, context):
                 session,
             )
 
-            sessions.pop(user_id, None)
+            sessions.pop(
+                user_id,
+                None,
+            )
 
             await message.reply_text(
                 result,
@@ -1916,7 +2266,10 @@ async def message_handler(update, context):
             log.exception("Publication failed")
 
             if session.get("published"):
-                sessions.pop(user_id, None)
+                sessions.pop(
+                    user_id,
+                    None,
+                )
 
                 await message.reply_text(
                     "⚠️ Допис уже опубліковано, "
@@ -1936,22 +2289,26 @@ async def message_handler(update, context):
 
     if message.photo:
         kind = "photo"
+
         file_id = message.photo[-1].file_id
 
     elif message.video:
         kind = "video"
+
         file_id = message.video.file_id
 
     else:
         await message.reply_text(
             "Надішли фото або відео з підписом."
         )
+
         return
 
     if len(session["media"]) >= MAX_MEDIA:
         await message.reply_text(
             f"⚠️ Максимум {MAX_MEDIA} матеріалів."
         )
+
         return
 
     if not session["media"]:
@@ -1959,11 +2316,15 @@ async def message_handler(update, context):
             message.caption or ""
         ).strip()
 
-        if not caption and session["mode"] != "add":
+        if (
+            not caption
+            and session["mode"] != "add"
+        ):
             await message.reply_text(
                 "⚠️ До головного фото або відео "
                 "потрібно додати опис."
             )
+
             return
 
         session["caption"] = caption
@@ -1980,7 +2341,9 @@ async def message_handler(update, context):
     )
 
 
+# =========================================================
 # ЗАПУСК БОТА
+# =========================================================
 
 def main():
     if not BOT_TOKEN:
@@ -2002,31 +2365,59 @@ def main():
         Application.builder()
         .token(BOT_TOKEN)
         .concurrent_updates(False)
+        .read_timeout(30)
+        .write_timeout(30)
+        .connect_timeout(30)
         .build()
     )
 
     app.add_handler(
-        CommandHandler("start", start)
+        CommandHandler(
+            "start",
+            start,
+        )
     )
 
     app.add_handler(
-        CommandHandler("chatid", chatid)
+        CommandHandler(
+            "chatid",
+            chatid,
+        )
     )
 
     app.add_handler(
-        CommandHandler("initdb", initdb)
+        CommandHandler(
+            "initdb",
+            initdb,
+        )
     )
 
     app.add_handler(
-        CommandHandler("updatepin", updatepin)
+        CommandHandler(
+            "updatepin",
+            updatepin,
+        )
     )
 
     app.add_handler(
-        CommandHandler("retrydelete", retrydelete)
+        CommandHandler(
+            "retrydelete",
+            retrydelete,
+        )
     )
 
     app.add_handler(
-        CommandHandler("updatebuttons", updatebuttons)
+        CommandHandler(
+            "updatebuttons",
+            updatebuttons,
+        )
+    )
+
+    app.add_handler(
+        CommandHandler(
+            "fix434",
+            fix434,
+        )
     )
 
     app.add_handler(
@@ -2062,7 +2453,7 @@ def main():
     )
 
     log.info(
-        "Your Best Auto Bot started - updatebuttons version"
+        "Your Best Auto Bot started - FIX434 VERSION"
     )
 
     app.run_polling(
