@@ -307,7 +307,7 @@ WATCH = {
     "arrive": "🇺🇦 Повідомити про прибуття",
     "sale": "🚘 Повідомити про початок продажу",
     "all": "🔔 Усі етапи до продажу",
-    "off": "🔕 Скасувати сповіщення",
+    "off": "🔕 Припинити стежити",
 }
 
 
@@ -333,22 +333,48 @@ def current_token(key, item):
 
 
 def watch_menu(key, item, uid):
-    choices = ["arrive", "sale", "all"] if stage(item) == "road" else ["sale"]
-    current = item.get("watch", {}).get(uid)
-    if current:
-        choices.append("off")
-    if current == "sale" and stage(item) == "prep":
-        choices.remove("sale")
-    rows = [
-        [
-            InlineKeyboardButton(
-                ("✓ " if current == opt else "") + WATCH[opt],
-                callback_data=f"watch:{key}:{opt}",
-            )
-        ]
-        for opt in choices
+    if uid not in item.get("watch", {}):
+        return None
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(WATCH["off"], callback_data=f"watch:{key}:off")]
+    ])
+
+
+async def channel_invites(bot, user_id):
+    channels = [
+        (CHANNEL_ID, "🚘 АВТО В ПРОДАЖУ"),
+        (PREP_CHANNEL_ID, "🚧 АВТО У ПІДГОТОВЦІ"),
+        (ROAD_CHANNEL_ID, "🚢 АВТО В ДОРОЗІ"),
     ]
-    return InlineKeyboardMarkup(rows)
+
+    async def check(channel, title):
+        if not channel:
+            return None
+        try:
+            chat_id = int(channel) if re.fullmatch(r"-?\d+", str(channel)) else channel
+            member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+            # Only offer public channels with confirmed non-membership.
+            if member.status != "left":
+                return None
+            username = (channel[1:] if str(channel).startswith("@")
+                        else (await bot.get_chat(chat_id)).username)
+            if username and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+                return InlineKeyboardButton(title, url=f"https://t.me/{username}")
+        except Exception as exc:
+            log.warning("Channel check skipped for %s (%s)", channel, type(exc).__name__)
+        return None
+
+    results = await asyncio.gather(
+        *(asyncio.wait_for(check(channel, title), timeout=3) for channel, title in channels),
+        return_exceptions=True,
+    )
+    rows = []
+    seen = set()
+    for button in results:
+        if isinstance(button, InlineKeyboardButton) and button.url.lower() not in seen:
+            rows.append([button])
+            seen.add(button.url.lower())
+    return rows
 
 
 async def watch_start(update, context, key):
@@ -364,14 +390,27 @@ async def watch_start(update, context, key):
                 return await msg.reply_text("Це авто вже продано.")
             return await msg.reply_text("Авто вже в продажу! " + sale_link(item))
         uid = str(update.effective_user.id)
-        note = "Обери, коли надіслати повідомлення."
-        if stage(item) == "prep":
-            if not item.get("watch", {}).get(uid):
-                item.setdefault("watch", {})[uid] = "sale"
-                await save_preps(context.bot, data)
-            note = "✅ Повідомимо, коли авто надійде у продаж."
+        road = stage(item) == "road"
+        preference = "all" if road else "sale"
+        subs = item.setdefault("watch", {})
+        if subs.get(uid) != preference:
+            subs[uid] = preference
+            await save_preps(context.bot, data)
+        note = (
+            "Повідомимо вас, коли авто прибуде в Україну, а потім — коли надійде у продаж."
+            if road else "Повідомимо вас, коли авто надійде у продаж."
+        )
+        rows = await channel_invites(context.bot, update.effective_user.id)
+        if rows:
+            note += (
+                "\n\nЩоб бачити й інші автомобілі, підпишіться на канал нижче."
+                if len(rows) == 1 else
+                "\n\nЩоб бачити й інші автомобілі, підпишіться на наші канали."
+            )
+        rows.extend(watch_menu(key, item, uid).inline_keyboard)
         await msg.reply_text(
-            item["name"] + "\n" + note, reply_markup=watch_menu(key, item, uid)
+            f"✅ Ви стежите за автомобілем!\n\n{item['name']}\n\n{note}",
+            reply_markup=InlineKeyboardMarkup(rows),
         )
     except Exception:
         log.exception("Watch start")
@@ -408,7 +447,11 @@ async def watch_callback(update, context):
             note = "✅ Сповіщення активовано\n" + WATCH[opt]
         await save_preps(context.bot, data)
         keyboard = None if stage(item) == "sale" else watch_menu(key, item, uid)
-        await q.edit_message_text(item["name"] + "\n" + note, reply_markup=keyboard)
+        confirmation = item["name"] + "\n" + note
+        if getattr(q.message, "photo", None) or getattr(q.message, "video", None):
+            await q.edit_message_caption(caption=confirmation, reply_markup=keyboard)
+        else:
+            await q.edit_message_text(confirmation, reply_markup=keyboard)
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             await q.message.reply_text("Перевір підписку через кнопку під оголошенням.")
@@ -445,9 +488,8 @@ async def notify(bot, data, key):
         return "Продано. Чергу закрито."
     sale = stage(item) == "sale"
     url = sale_link(item) if sale else item["prep_url"]
-    heading = (
-        "🚘 Авто вже в продажу!" if sale else "🇺🇦 Авто прибуло й уже у підготовці!"
-    )
+    heading = "🔥 Автомобіль уже в продажу!" if sale else "🇺🇦 Автомобіль прибув в Україну!"
+    heading += "\n\n" + item["name"]
     if sale:
         text = html.unescape(re.sub(r"<[^>]+>", "", rec["caption"]))
         price = next(
@@ -475,7 +517,11 @@ async def notify(bot, data, key):
     sent = blocked = 0
     for uid in list(pending):
         buttons = list(rows)
+        caption = heading
+        if not sale:
+            caption += "\n\nАвтомобіль уже готуємо до продажу."
         if uid in item.get("watch", {}):
+            caption += " Повідомимо вас, щойно він надійде у продаж."
             buttons.append(
                 [InlineKeyboardButton(WATCH["off"], callback_data=f"watch:{key}:off")]
             )
@@ -485,7 +531,7 @@ async def notify(bot, data, key):
             await send(
                 chat_id=int(uid),
                 **{kind: rec["file"]},
-                caption=heading + "\n\n" + item["name"],
+                caption=caption,
                 reply_markup=InlineKeyboardMarkup(buttons),
             )
             sent += 1
@@ -1901,9 +1947,7 @@ async def listing_keyboard(bot, history_url, token):
                 [
                     [
                         InlineKeyboardButton(
-                            "🔔 СТЕЖИТИ ЗА АВТО"
-                            if token.startswith("r_")
-                            else "🔔 ПОВІДОМИТИ ПРО ПОЧАТОК ПРОДАЖУ",
+                            "🔔 СТЕЖИТИ ЗА АВТО",
                             url=f"https://t.me/{me.username}?start=w_{token[2:]}",
                         )
                     ]
@@ -2517,83 +2561,4 @@ def main():
     )
     app.add_handler(CallbackQueryHandler(archive_callback, pattern=r"^archive:"))
     app.add_handler(
-        CallbackQueryHandler(inbox_reply, pattern=r"^inbox:[0-9]+:[rps]_[0-9]+$")
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(
-            prep_callback, pattern=r"^prep:(add|sale|edit|move|count):[0-9]+$"
-        )
-    )
-
-    app.add_handler(
-        MessageHandler(filters.PHOTO | filters.VIDEO, media_handler), group=0
-    )
-
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler), group=0
-    )
-
-    app.add_handler(
-        MessageHandler(
-            (
-                filters.VOICE
-                | filters.VIDEO_NOTE
-                | filters.Document.ALL
-                | filters.AUDIO
-                | filters.Sticker.ALL
-            )
-            & ~filters.COMMAND,
-            other_message,
-        ),
-        group=0,
-    )
-
-    log.info("Your Best Auto Bot started")
-
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-async def updatepin(update, context):
-    if (
-        update.effective_user.id not in ADMIN_IDS
-        or update.effective_chat.type != "private"
-    ):
-        return
-    try:
-        road = road_channel()
-        chat = await context.bot.get_chat(road)
-        if chat.type != "channel":
-            raise ValueError("Перевір канал.")
-    except Exception as e:
-        return await update.message.reply_text(str(e))
-    keyboard = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("🚢 Авто в дорозі", url="https://t.me/" + road[1:])],
-            [
-                InlineKeyboardButton(
-                    "🚙 Готуємо до продажу",
-                    url="https://t.me/yourbestauto_prepare",
-                    api_kwargs={"style": "primary"},
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🤝 Продані автомобілі",
-                    url="https://t.me/YourBestAuto_SoldCars",
-                    api_kwargs={"style": "success"},
-                )
-            ],
-        ]
-    )
-    try:
-        await context.bot.edit_message_reply_markup(
-            chat_id="@yourbestauto1", message_id=401, reply_markup=keyboard
-        )
-        await update.message.reply_text("✅ Кнопки оновлено.")
-    except Exception as e:
-        await update.message.reply_text(f"❌ Помилка: {e}")
-
-
-if __name__ == "__main__":
-    main()
+        CallbackQueryHandler(inbox_reply, p
