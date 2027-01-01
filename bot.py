@@ -6,6 +6,8 @@ import html
 import asyncio
 import logging
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from dotenv import load_dotenv
 from telegram import (
@@ -25,6 +27,7 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    TypeHandler,
     MessageHandler,
     ContextTypes,
     filters,
@@ -313,12 +316,20 @@ async def watch_start(update, context, key):
         item = data.get(key)
         if not item or item.get("withdrawn"):
             return await msg.reply_text("Авто не знайдено.")
+        uid = str(update.effective_user.id)
         if stage(item) == "sale":
             rec = listing_records(data).get("s_" + key, {})
             if rec.get("archive_id"):
                 return await msg.reply_text("Це авто вже продано.")
-            return await msg.reply_text("Авто вже в продажу! " + sale_link(item))
-        uid = str(update.effective_user.id)
+            # Old road/prep links can still start/continue tracking until sold.
+            subs = item.setdefault("watch", {})
+            if subs.get(uid) != "sold":
+                subs[uid] = "sold"
+                await save_preps(context.bot, data)
+            return await msg.reply_text(
+                "Авто вже в продажу! " + sale_link(item) + "\nПовідомимо про нові матеріали та коли авто буде продано.",
+                reply_markup=watch_menu(key, item, uid),
+            )
         road = stage(item) == "road"
         preference = "all" if road else "sale"
         subs = item.setdefault("watch", {})
@@ -326,9 +337,9 @@ async def watch_start(update, context, key):
             subs[uid] = preference
             await save_preps(context.bot, data)
         note = (
-            "Повідомимо вас, коли авто прибуде в Україну, а потім — коли надійде у продаж."
+            "Повідомимо про нові фото та відео, прибуття авто в Україну, початок продажу та коли його буде продано."
             if road
-            else "Повідомимо вас, коли авто надійде у продаж."
+            else "Повідомимо про нові фото та відео, початок продажу та коли авто буде продано."
         )
         rows = await channel_invites(context.bot, update.effective_user.id)
         if rows:
@@ -363,9 +374,14 @@ async def watch_callback(update, context):
         if opt == "off":
             subs.pop(uid, None)
             item.get("pending", {}).pop(uid, None)
+            item.get("sold_pending", {}).pop(uid, None)
             note = "🔕 Сповіщення скасовано."
         elif stage(item) == "sale":
-            return await q.message.reply_text("Підписку завершено. Авто вже вийшло у продаж.")
+            rec = listing_records(data).get("s_" + key, {})
+            if rec.get("archive_id"):
+                return await q.message.reply_text("Авто вже продано.")
+            subs[uid] = "sold"
+            note = "✅ Повідомимо про нові матеріали та фактичний продаж авто."
         elif stage(item) == "prep" and opt != "sale":
             return await q.message.reply_text(
                 "Авто вже у підготовці.", reply_markup=watch_menu(key, item, uid)
@@ -374,7 +390,7 @@ async def watch_callback(update, context):
             subs[uid] = opt
             note = "✅ Сповіщення активовано\n" + WATCH[opt]
         await save_preps(context.bot, data)
-        keyboard = None if stage(item) == "sale" else watch_menu(key, item, uid)
+        keyboard = watch_menu(key, item, uid)
         confirmation = item["name"] + "\n" + note
         if getattr(q.message, "photo", None) or getattr(q.message, "video", None):
             await q.edit_message_caption(caption=confirmation, reply_markup=keyboard)
@@ -397,7 +413,9 @@ def enqueue(item):
     for uid, opt in list(item.get("watch", {}).items()):
         if stage(item) == "sale" or opt in ("arrive", "all"):
             pending[uid] = stage(item)
-        if stage(item) == "sale" or opt == "arrive":
+        if stage(item) == "sale":
+            item["watch"][uid] = "sold"
+        elif opt == "arrive":
             del item["watch"][uid]
         elif opt == "all":
             item["watch"][uid] = "sale"
@@ -437,6 +455,7 @@ async def notify(bot, data, key):
             )
         ]
     ]
+    rows.append([InlineKeyboardButton("📸 Переглянути фото та відео", url=rec["history_url"])])
     rows.extend((row for row in markup.inline_keyboard if row[0].text == CONTACT_BUTTON_TEXT))
     sent = blocked = 0
     for uid in list(pending):
@@ -445,7 +464,10 @@ async def notify(bot, data, key):
         if not sale:
             caption += "\n\nАвтомобіль уже готуємо до продажу."
         if uid in item.get("watch", {}):
-            caption += " Повідомимо вас, щойно він надійде у продаж."
+            caption += (
+                "\n\nПовідомимо вас, коли автомобіль буде продано."
+                if sale else " Повідомимо вас про нові матеріали, початок продажу та продаж авто."
+            )
             buttons.append([InlineKeyboardButton(WATCH["off"], callback_data=f"watch:{key}:off")])
         kind = rec["kind"]
         send = bot.send_photo if kind == "photo" else bot.send_video
@@ -472,6 +494,281 @@ async def notify(bot, data, key):
     return f"🔔 Надіслано: {sent}. Заблоковано: {blocked}. Залишилось: {len(pending)}." + (
         " /retrynotify" if pending else ""
     )
+
+
+
+MEDIA_NOTICE_DELAY = 10 * 60
+MEDIA_NOTICE_RETRY = 60
+
+class MediaNoticeDue:
+    def __init__(self, key):
+        self.key = str(key)
+
+def schedule_media_notice(application, key, due):
+    tasks = application.bot_data.setdefault("_media_notice_tasks", {})
+    old = tasks.pop(str(key), None)
+    if old and not old.done():
+        old.cancel()
+
+    async def wait_and_enqueue():
+        try:
+            await asyncio.sleep(max(0, due - time.time()))
+            # Process through the application's normal sequential update queue.
+            # A background task never writes the JSON database directly.
+            await application.update_queue.put(MediaNoticeDue(key))
+        except asyncio.CancelledError:
+            return
+        finally:
+            if tasks.get(str(key)) is asyncio.current_task():
+                tasks.pop(str(key), None)
+    tasks[str(key)] = asyncio.create_task(wait_and_enqueue())
+
+def add_media_notice(item, event, count, now=None):
+    if not count or stage(item) not in ("road", "prep", "sale") or not item.get("watch"):
+        return False
+    now = time.time() if now is None else now
+    notice = item.setdefault("media_notice", {"events": {}, "due_at": 0})
+    events = notice.setdefault("events", {})
+    if event in events:
+        return True
+    events[event] = int(count)
+    notice["due_at"] = now + MEDIA_NOTICE_DELAY
+    # A new publication begins a fresh combined notification, including any
+    # pending events. Recipients are resolved at delivery time (opt-outs honored).
+    notice.pop("recipients", None)
+    notice.pop("attempts", None)
+    return True
+
+async def record_media_notice(application, data, key, event, count):
+    item = data.get(key)
+    if not item or not add_media_notice(item, event, count):
+        return False
+    await save_preps(application.bot, data)
+    schedule_media_notice(application, key, item["media_notice"]["due_at"])
+    return True
+
+def history_media_message(update):
+    msg = update.message
+    chat = update.effective_chat
+    if not msg or not chat or not HISTORY_NUMERIC_ID or chat.id != HISTORY_NUMERIC_ID:
+        return None
+    if getattr(msg, "is_automatic_forward", False):
+        return None
+    if not getattr(msg, "message_thread_id", None):
+        return None
+    # Accept direct posts by the owner or an anonymous admin posting as
+    # the history group itself. Do not count bot-generated history uploads.
+    sender_chat = getattr(msg, "sender_chat", None)
+    user = update.effective_user
+    official_channels = {str(x).lower().lstrip("@") for x in (CHANNEL_ID, PREP_CHANNEL_ID, ROAD_CHANNEL_ID) if x}
+    official_sender = sender_chat and (
+        sender_chat.id in (HISTORY_NUMERIC_ID, CHANNEL_NUMERIC_ID)
+        or str(getattr(sender_chat, "username", "") or "").lower() in official_channels
+    )
+    if not official_sender and (not user or user.id not in ADMIN_IDS or user.is_bot):
+        return None
+    doc = getattr(msg, "document", None)
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    if not (
+        getattr(msg, "photo", None) or getattr(msg, "video", None)
+        or getattr(msg, "video_note", None) or getattr(msg, "animation", None)
+        or mime.startswith(("image/", "video/"))
+    ):
+        return None
+    return msg
+
+async def direct_history_media(update, context):
+    msg = history_media_message(update)
+    if not msg:
+        return
+    key = str(msg.message_thread_id)
+    try:
+        data = await load_preps(context.bot)
+        item = data.get(key)
+        if not item or stage(item) not in ("road", "prep", "sale") or not item.get("watch"):
+            return
+        rec = listing_records(data).get(current_token(key, item))
+        if not rec or rec.get("archive_id") or rec.get("archive_done"):
+            return
+        # Message IDs are unique in this group, including individual album items.
+        await record_media_notice(context.application, data, key, "direct:" + str(msg.message_id), 1)
+    except Exception:
+        log.exception("Could not record direct history media for topic %s", key)
+
+async def deliver_media_notice(event, context):
+    app, bot, key = context.application, context.bot, event.key
+    try:
+        data = await load_preps(bot)
+        item = data.get(key)
+        if not item or not item.get("media_notice"):
+            return
+        notice = item["media_notice"]
+        if stage(item) not in ("road", "prep", "sale") or not item.get("watch"):
+            item.pop("media_notice", None)
+            await save_preps(bot, data)
+            return
+        due = float(notice.get("due_at", 0))
+        if due > time.time():
+            schedule_media_notice(app, key, due)
+            return
+        rec = listing_records(data).get(current_token(key, item))
+        if not rec or rec.get("archive_id") or rec.get("archive_done"):
+            item.pop("media_notice", None)
+            await save_preps(bot, data)
+            return
+        url = rec.get("history_url") or item.get("topic", {}).get("history_url")
+        if not url:
+            log.warning("History URL missing for media notification %s", key)
+            return
+        count = sum(int(n) for n in notice.get("events", {}).values())
+        if not count:
+            item.pop("media_notice", None)
+            await save_preps(bot, data)
+            return
+        recipients = notice.get("recipients")
+        if recipients is None:
+            recipients = notice["recipients"] = list(item["watch"])
+            await save_preps(bot, data)
+        rows = [
+            [InlineKeyboardButton("📸 Переглянути фото та відео", url=url)],
+            [InlineKeyboardButton(WATCH["off"], callback_data=f"watch:{key}:off")],
+        ]
+        keyboard = InlineKeyboardMarkup(rows)
+        text = f"📸 Нові матеріали автомобіля!\n\n{item['name']}\n\nДодано нові матеріали: {count}."
+        retries = notice.setdefault("attempts", {})
+        retry_after = MEDIA_NOTICE_RETRY
+        finished = 0
+        for uid in list(recipients):
+            if uid not in item.get("watch", {}):
+                recipients.remove(uid)
+                continue
+            try:
+                await bot.send_message(chat_id=int(uid), text=text, reply_markup=keyboard)
+                recipients.remove(uid)
+                retries.pop(uid, None)
+                finished += 1
+            except Forbidden:
+                recipients.remove(uid)
+                retries.pop(uid, None)
+                item["watch"].pop(uid, None)
+                finished += 1
+            except TelegramError as exc:
+                wait = getattr(exc, "retry_after", None)
+                if wait is not None:
+                    retry_after = max(retry_after, (wait.total_seconds() if hasattr(wait, "total_seconds") else wait)+1)
+                    break
+                retries[uid] = retries.get(uid, 0) + 1
+                if retries[uid] >= 3:
+                    recipients.remove(uid)
+                    retries.pop(uid, None)
+                    log.warning("Media notification could not be sent to %s", uid)
+            if finished and finished % 10 == 0:
+                await save_preps(bot, data)
+            await asyncio.sleep(0.09)
+        if recipients:
+            notice["due_at"] = time.time() + retry_after
+            await save_preps(bot, data)
+            schedule_media_notice(app, key, notice["due_at"])
+        else:
+            item.pop("media_notice", None)
+            await save_preps(bot, data)
+    except Exception:
+        log.exception("Media notification failed for topic %s", key)
+        schedule_media_notice(app, key, time.time() + MEDIA_NOTICE_RETRY)
+
+class SoldNoticeDue:
+    def __init__(self, key):
+        self.key = str(key)
+
+def schedule_sold_notice(application, key, due):
+    tasks = application.bot_data.setdefault("_sold_notice_tasks", {})
+    old = tasks.pop(str(key), None)
+    if old and not old.done():
+        old.cancel()
+    async def wait_and_enqueue():
+        try:
+            await asyncio.sleep(max(0, due-time.time()))
+            await application.update_queue.put(SoldNoticeDue(key))
+        except asyncio.CancelledError:
+            return
+        finally:
+            if tasks.get(str(key)) is asyncio.current_task():
+                tasks.pop(str(key), None)
+    tasks[str(key)] = asyncio.create_task(wait_and_enqueue())
+
+def enqueue_sold(item):
+    # Keep recipients until the original listing has actually been archived.
+    item.setdefault("sold_pending", {uid: True for uid in item.get("watch", {})})
+    item["pending"] = {}
+    item.pop("media_notice", None)
+
+async def notify_sold(bot, data, key, application=None):
+    item = data.get(key)
+    if not item or not item.get("sold_pending"):
+        return ""
+    rec = listing_records(data).get("s_" + key)
+    if not rec or not rec.get("archive_done"):
+        return ""
+    pending = item["sold_pending"]
+    attempts = item.setdefault("sold_attempts", {})
+    url = telegram_post_url(SOLD_CHANNEL_ID, rec.get("archive_id"))
+    rows = [[InlineKeyboardButton("Переглянути проданий автомобіль", url=url)]] if url else []
+    text = "✅ ПРОДАНО\n\n" + item["name"] + "\n\nСповіщення щодо цього автомобіля завершено."
+    sent = blocked = 0
+    delay = 60
+    for uid in list(pending):
+        if uid not in item.get("watch", {}):
+            pending.pop(uid, None)
+            continue
+        try:
+            await bot.send_message(chat_id=int(uid), text=text, reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+            sent += 1
+        except Forbidden:
+            blocked += 1
+        except TelegramError as exc:
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None:
+                delay = max(delay, (wait.total_seconds() if hasattr(wait, "total_seconds") else wait)+1)
+                break
+            attempts[uid] = attempts.get(uid, 0) + 1
+            if attempts[uid] < 3:
+                continue
+            log.warning("Sold notice not deliverable to %s",uid)
+        pending.pop(uid, None)
+        attempts.pop(uid, None)
+        item.get("watch", {}).pop(uid, None)
+        if (sent+blocked) % 10 == 0:
+            await save_preps(bot, data)
+        await asyncio.sleep(0.09)
+    if not pending:
+        item.pop("sold_pending", None)
+        item.pop("sold_attempts", None)
+        item["watch"] = {}
+    await save_preps(bot, data)
+    if pending and application:
+        schedule_sold_notice(application, key, time.time()+delay)
+    return f"🔔 Про продаж повідомлено: {sent}. Заблоковано: {blocked}. Залишилось: {len(pending)}."
+
+async def deliver_sold_notice(event, context):
+    try:
+        data = await load_preps(context.bot)
+        await notify_sold(context.bot, data, event.key, context.application)
+    except Exception:
+        log.exception("Sold notification retry failed for %s", event.key)
+        schedule_sold_notice(context.application, event.key, time.time()+60)
+
+async def restore_media_notices(application):
+    try:
+        data = await load_preps(application.bot)
+        for key, item in data.items():
+            if not key.isdigit():
+                continue
+            if item.get("media_notice"):
+                schedule_media_notice(application, key, float(item["media_notice"].get("due_at", 0)))
+            if item.get("sold_pending"):
+                schedule_sold_notice(application, key, time.time())
+    except Exception:
+        log.exception("Could not restore pending media notifications")
 
 
 def move_keyboard():
@@ -609,7 +906,13 @@ async def publish_preparation(context, session):
         topic = item["topic"]
         if mode == "add":
             await upload_new(context, s, topic)
-            return "✅ Матеріали додано до історії."
+            # One publication is one event, even if Telegram splits an album.
+            event = s.setdefault("media_notice_id", "bot:" + uuid.uuid4().hex)
+            queued = await record_media_notice(context.application, data, key, event, len(s["media"]))
+            return "✅ Матеріали додано до історії." + (
+                "\n🔔 Підписники отримають одне сповіщення через 10 хвилин після останніх матеріалів."
+                if queued else ""
+            )
         if mode == "edit":
             rec = listing_records(data)[current_token(key, item)]
             header = ROAD_TITLE if stage(item) == "road" else PREP_TITLE
@@ -764,8 +1067,13 @@ async def maintenance(update, context):
             note = ""
             if cmd == "/retrydelete" and (item.get("remove") or item.get("prep_delete_pending")):
                 note = await cleanup(bot, data, key)
-            elif cmd == "/retrynotify" and item.get("pending"):
-                note = await notify(bot, data, key)
+            elif cmd == "/retrynotify" and (item.get("pending") or item.get("sold_pending")):
+                notes = []
+                if item.get("pending"):
+                    notes.append(await notify(bot, data, key))
+                if item.get("sold_pending"):
+                    notes.append(await notify_sold(bot, data, key, context.application))
+                note = " ".join(filter(None, notes))
             elif cmd == "/watchbuttons" and stage(item) in ("road", "prep"):
                 try:
                     await bot.edit_message_reply_markup(
@@ -1168,6 +1476,7 @@ async def post_init(application: Application):
             log.warning("Група історії не має увімкнених гілок.")
     except Exception as e:
         log.exception("Не вдалося отримати групу історії: %s", e)
+    await restore_media_notices(application)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2076,6 +2385,213 @@ _MONEY = re.compile(
 )
 
 
+
+SOLD_TITLE = "✅ ПРОДАНО"
+
+def sold_status_line(text):
+    normalized = re.sub(r"^[\W_]+|[\W_]+$", "", text.strip().casefold()).strip()
+    noun = r"(?:авто|автомобіль|автомобиль|машина)"
+    sold = r"(?:продано|проданий|продане|продана|продан|проданный|проданное|sold)"
+    return bool(re.fullmatch(r"(?:" + sold + r"|" + noun + r"\s+" + sold + r"|" + sold + r"\s+" + noun + r")", normalized))
+
+def sold_caption_plan(text):
+    """Prepend one canonical title; remove old standalone titles or title suffixes."""
+    cuts = []
+    position = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if sold_status_line(body):
+            cuts.append((position, position+len(line)))
+        else:
+            # Preserve the actual vehicle name if the old status was attached
+            # to it by a separator (e.g. Ford Edge — Продано).
+            for m in re.finditer(r"(?:\s*[—–|•:]\s*|\s+-\s+|\s+✅\s*)", body):
+                if sold_status_line(body[m.end():]):
+                    cuts.append((position+m.start(), position+len(body)))
+                    break
+                if sold_status_line(body[:m.start()]):
+                    cuts.append((position, position+m.end()))
+                    break
+        position += len(line)
+    chunks, cursor = [], 0
+    for start, end in cuts:
+        chunks.append(text[cursor:start])
+        cursor = end
+    chunks.append(text[cursor:])
+    remaining = "".join(chunks)
+    body = remaining.lstrip("\r\n")
+    trimmed = len(remaining)-len(body)
+    prefix = SOLD_TITLE+"\n\n"
+    new = prefix+body
+    if len(new.encode("utf-16-le"))//2 > 1024:
+        raise ValueError("підпис перевищить 1024 символи; потрібно трохи скоротити опис")
+    if new == text:
+        return None
+    ranges = [(len(text[:a].encode("utf-16-le"))//2,len(text[:b].encode("utf-16-le"))//2) for a,b in cuts]
+    shift = len(prefix.encode("utf-16-le"))//2
+    def map_offset(offset):
+        removed = sum(max(0,min(offset,b)-a) for a,b in ranges if offset>a)
+        return shift+max(0,offset-removed-trimmed)
+    return new, map_offset
+
+def sold_caption_edit(text, entities):
+    from copy import copy
+    plan = sold_caption_plan(text)
+    if not plan:
+        return None
+    new, map_offset = plan
+    result = []
+    for entity in entities or []:
+        a, b = map_offset(entity.offset), map_offset(entity.offset+entity.length)
+        if b>a:
+            part=copy(entity)
+            part.offset,part.length=a,b-a
+            result.append(part)
+    return new,result
+
+async def updatesold(update, context):
+    """Owner-only explicit bulk maintenance, restricted to the sold channel."""
+    if not update.message or update.effective_chat.type != "private" or update.effective_user.id not in ADMIN_IDS:
+        return
+    msg,bot=update.message,context.bot
+    client=None
+    changed=already=skipped=0
+    failed=[]
+    try:
+        chat=await bot.get_chat(SOLD_CHANNEL_ID)
+        if chat.type!="channel" or chat.id in (DB_CHANNEL_ID,(await bot.get_chat(CHANNEL_ID)).id,(await bot.get_chat(PREP_CHANNEL_ID)).id):
+            raise ValueError("Перевір SOLD_CHANNEL_ID. Канал проданих має бути окремим.")
+        data=await load_preps(bot)
+        known={int(r["archive_id"]):r for r in listing_records(data).values()
+               if r.get("archive_id") and r.get("archive_chat")==chat.id}
+        args=list(context.args)
+        scan_all=not args or args[0].lower()=="all"
+        if args and args[0].lower()=="all":
+            args.pop(0)
+        explicit=set()
+        for arg in args:
+            m=re.fullmatch(r"https://t\.me/([\w]+)/([1-9]\d*)/?",arg,re.I)
+            if not m or m[1].lower()!=(chat.username or "").lower():
+                raise ValueError("Надішли посилання саме з каналу проданих автомобілів.")
+            explicit.add(int(m[2]))
+        limit=max(set(known)|explicit,default=0)
+        if not limit:
+            return await msg.reply_text("Надішли /updatesold all і посилання на найновіший проданий автомобіль.")
+        if TELEGRAM_API_ID and TELEGRAM_API_HASH and chat.username:
+            try:
+                from telethon import TelegramClient, utils
+                from telethon.sessions import MemorySession
+                from telethon.tl.functions.messages import EditMessageRequest
+                from telethon.tl.types import MessageEntityBold
+                client=TelegramClient(MemorySession(),int(TELEGRAM_API_ID),TELEGRAM_API_HASH)
+                await client.start(bot_token=BOT_TOKEN)
+                peer=await client.get_input_entity("@"+chat.username)
+                if utils.get_peer_id(peer)!=chat.id:
+                    raise ValueError("Канал не збігається.")
+            except Exception:
+                log.warning("Sold title refresh: using private previews",exc_info=True)
+                if client:
+                    await client.disconnect()
+                client=None
+        if scan_all and limit>2000:
+            return await msg.reply_text("Понад 2000 номерів дописів. Надішли /updatesold і посилання на вибрані оголошення.")
+        scan_range=scan_all and (client or limit<=150)
+        ids=sorted(set(range(1,limit+1)) if scan_range else ((set(known)|explicit) if scan_all else explicit))
+        if not ids:
+            return await msg.reply_text("Немає підтверджених дописів. Надішли /updatesold і посилання.")
+        await msg.reply_text(f"Перевіряю старі оголошення (до {len(ids)} номерів). Зміню лише заголовок.")
+        if client:
+            for start in range(0,len(ids),50):
+                batch=ids[start:start+50]
+                live_posts=await client.get_messages(peer,ids=batch)
+                for mid,live in zip(batch,live_posts):
+                    if not live or not (live.photo or live.video) or not live.message:
+                        skipped+=1
+                        continue
+                    # Unrecorded old posts must look like car listings (history
+                    # button or existing sold heading); don't edit unrelated posts.
+                    history_button=any(
+                        HISTORY_USERNAME.casefold() in str(getattr(b,"url","")).casefold()
+                        for row in (getattr(getattr(live,"reply_markup",None),"rows",None) or [])
+                        for b in row.buttons
+                    )
+                    if mid not in known and mid not in explicit and not history_button and not any(sold_status_line(x) for x in live.message.splitlines()):
+                        skipped+=1
+                        continue
+                    try:
+                        edit=sold_caption_edit(live.message,live.entities)
+                        if not edit:
+                            already+=1
+                            continue
+                        new,entities=edit
+                        entities.insert(0,MessageEntityBold(0,len(SOLD_TITLE.encode("utf-16-le"))//2))
+                        await client(EditMessageRequest(peer=peer,id=mid,message=new,entities=entities,reply_markup=live.reply_markup,invert_media=getattr(live,"invert_media",None)))
+                        changed+=1
+                    except Exception:
+                        log.exception("Sold heading failed for %s",mid)
+                        failed.append(mid)
+                    await asyncio.sleep(0.45)
+        else:
+            from types import SimpleNamespace
+            from telegram import MessageEntity
+            for mid in ids:
+                temp=None
+                try:
+                    temp=await bot.forward_message(chat_id=msg.chat_id,from_chat_id=chat.id,message_id=mid,disable_notification=True)
+                    if not (temp.photo or temp.video) or not temp.caption:
+                        skipped+=1
+                        continue
+                    history_button=any(
+                        HISTORY_USERNAME.casefold() in str(getattr(b,"url","")).casefold()
+                        for row in (temp.reply_markup.inline_keyboard if temp.reply_markup else [])
+                        for b in row
+                    )
+                    if mid not in known and mid not in explicit and not history_button and not any(sold_status_line(x) for x in temp.caption.splitlines()):
+                        skipped+=1
+                        continue
+                    edit=sold_caption_edit(temp.caption,[SimpleNamespace(**e.to_dict()) for e in temp.caption_entities or []])
+                    if not edit:
+                        already+=1
+                        continue
+                    new,entities=edit
+                    entities.insert(0,SimpleNamespace(type="bold",offset=0,length=len(SOLD_TITLE.encode("utf-16-le"))//2))
+                    # Never strip history buttons if the forward didn't expose them.
+                    markup=temp.reply_markup
+                    if not markup and mid in known and known[mid].get("history_url"):
+                        markup=archive_history(known[mid])
+                    if not markup:
+                        raise ValueError("не вдалося підтвердити кнопки старого допису")
+                    kwargs={}
+                    if getattr(temp,"show_caption_above_media",False):
+                        kwargs["show_caption_above_media"]=True
+                    await bot.edit_message_caption(chat_id=chat.id,message_id=mid,caption=new,caption_entities=[MessageEntity.de_json(vars(e),bot) for e in entities],reply_markup=markup,**kwargs)
+                    changed+=1
+                except Exception as exc:
+                    if "message to forward not found" in str(exc).lower():
+                        skipped+=1
+                    else:
+                        log.exception("Sold heading failed for %s",mid)
+                        failed.append(mid)
+                finally:
+                    if temp:
+                        try:
+                            await bot.delete_message(chat_id=msg.chat_id,message_id=temp.message_id)
+                        except TelegramError:
+                            pass
+                    await asyncio.sleep(1.15)
+        report=f"✅ Оновлено: {changed}. Уже з потрібним заголовком: {already}. Пропущено: {skipped}."
+        if failed:
+            report+="\nНе оновлено № "+", ".join(map(str,failed))[:2500]
+        if scan_all and not client:
+            report+="\nБез MTProto старі дописи, кнопки яких не вдалося підтвердити, залишено без змін. Для інших надішли /updatesold і посилання."
+        await msg.reply_text(report)
+    except Exception as e:
+        log.exception("Updatesold failed")
+        await msg.reply_text(f"Оновлено {changed}. Помилка: {e}")
+    finally:
+        if client:
+            await client.disconnect()
+
 def archive_caption(caption):
     head, marker, tail = caption.partition("📞 Тел. (Viber)")
     clean = []
@@ -2084,6 +2600,8 @@ def archive_caption(caption):
         raw = line[3:-4] if bold else line
         visible = html.unescape(re.sub("<[^>]*>", "", raw))
         visible = re.sub("[\\u200b-\\u200f\\ufeff\\ufe0f]", "", visible)
+        if sold_status_line(visible):
+            continue
         if re.match("^\\s*[💰💵💲🤑]\\s*", visible) and (
             _MONEY.search(visible) or re.search("під\\s+завдатком|[$€₴]", visible, re.I)
         ):
@@ -2108,7 +2626,10 @@ def archive_caption(caption):
             continue
         clean.append(f"<b>{body}</b>" if bold else body)
     top = re.sub("\\n{3,}", "\n\n", "\n".join(clean).strip())
-    return (top + ("\n\n" if top and marker else "") + marker + tail).strip()
+    body = (top + ("\n\n" if top and marker else "") + marker + tail).strip()
+    if not body:
+        return ""
+    return f"<b>{SOLD_TITLE}</b>\n\n{body}"
 
 
 def archive_keys(rows):
@@ -2267,7 +2788,7 @@ async def archive_forward(message, bot):
     return True
 
 
-async def archive_move(bot, data, rec):
+async def archive_move(bot, data, rec, application=None):
     source = await bot.get_chat(CHANNEL_ID)
     target = await bot.get_chat(SOLD_CHANNEL_ID)
     if (
@@ -2306,11 +2827,24 @@ async def archive_move(bot, data, rec):
         log.exception("Archive cleanup failed")
         return "⚠️ Копія у проданих. Не підтверджено видалення оригіналу. Перевір права та повтори через меню без повторної публікації."
     rec["archive_done"] = True
+    key = str(rec.get("topic", ""))
+    item = data.get(key)
+    if item and stage(item) == "sale" and listing_records(data).get("s_" + key) is rec:
+        enqueue_sold(item)
     try:
         await save_preps(bot, data)
     except Exception:
         return "Авто перенесено, але статус видалення не записано в базу."
-    return "✅ Авто перенесено. Оригінал видалено."
+    result = "✅ Авто перенесено. Оригінал видалено."
+    if item and item.get("sold_pending"):
+        try:
+            result += "\n" + await notify_sold(bot, data, key, application)
+        except Exception:
+            log.exception("Sold notification after archive failed")
+            if application:
+                schedule_sold_notice(application, key, time.time()+60)
+            result += "\n⚠️ Сповіщення про продаж залишено в черзі."
+    return result
 
 
 async def archive_callback(update, context):
@@ -2336,7 +2870,7 @@ async def archive_callback(update, context):
             await archive_preview(q.message, context.bot, key, rec)
         elif parts[1] == "go" and (rec.get("archive_id") or parts[3:] == [str(rec["message"])]):
             await q.edit_message_text("Переношу…")
-            result = await archive_move(context.bot, data, rec)
+            result = await archive_move(context.bot, data, rec, context.application)
             await q.message.reply_text(result, reply_markup=MAIN_KEYBOARD)
     except Exception:
         log.exception("Archive action failed")
@@ -2393,12 +2927,15 @@ def main():
     if not HISTORY_USERNAME:
         raise RuntimeError("HISTORY_USERNAME is empty")
     threading.Thread(target=run_web_server, daemon=True).start()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).concurrent_updates(False).build()
+    app.add_handler(TypeHandler(MediaNoticeDue, deliver_media_notice))
+    app.add_handler(TypeHandler(SoldNoticeDue, deliver_sold_notice))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("usa", usa_caption))
     app.add_handler(CommandHandler("chatid", chatid))
     app.add_handler(CommandHandler("initdb", initdb))
     app.add_handler(CommandHandler("updateprep", updateprep))
+    app.add_handler(CommandHandler("updatesold", updatesold))
     app.add_handler(CommandHandler("updatepin", updatepin))
     app.add_handler(
         CommandHandler(["retrydelete", "retrynotify", "watchbuttons", "checkroad"], maintenance)
@@ -2418,6 +2955,10 @@ def main():
     app.add_handler(
         CallbackQueryHandler(prep_callback, pattern="^prep:(add|sale|edit|move|count):[0-9]+$")
     )
+    app.add_handler(MessageHandler(
+        filters.ChatType.SUPERGROUP & (filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION | filters.Document.ALL),
+        direct_history_media,
+    ), group=0)
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO, media_handler), group=0)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler), group=0)
     app.add_handler(
