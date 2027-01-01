@@ -841,27 +841,52 @@ def active_vin_listings(data):
 def vin_requested(text):
     if not text:
         return False
-    text = text.casefold().replace("’", "'").replace("ʼ", "'")
-    text = re.sub(r"[–—]", "-", text)
-    # A standalone VIN / він / вин is a request. In sentences, avoid
-    # treating the ordinary Ukrainian pronoun "він" as a VIN request.
-    term = r"(?:vin(?:[\s-]*код)?|в[іи]н[\s-]*код|номер[аи]? кузова)"
-    if re.fullmatch(r"[\s!?.,]*(?:(?:в[іи]н)|" + term + r")[\s!?.,]*", text):
-        return True
-    if re.search(r"\b(?:не\s+(?:скин\w*|скидай\w*|надсила\w*|над[іи]шл\w*|відправ\w*|да[йт]\w*|треба|потрібно|потрібен)|без\s+vin)\b", text):
+    import unicodedata
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = re.sub(r"[–—‑−]", "-", text.replace("’", "'").replace("ʼ", "'"))
+    text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
+    # Explicit identifiers are recognized anywhere in a longer message.
+    # The alphabet variants also cover a mixed Latin/Cyrillic keyboard.
+    latin = r"(?:[vw][iіи][nн]|в[iіи]n)"
+    cyr = r"в[іиiеэ][нn]"
+    typo = r"(?:в[іиi]к|вінк|винк)"
+    suffix = r"(?:[кk][оo][дd](?:а|у|і|ы|ом|е)?|code|kod|номер|number)"
+    sep = r"[\s._/-]*"
+    explicit = r"(?:" + latin + r"(?:" + sep + suffix + r")?|(?:" + cyr + "|" + typo + r")" + sep + suffix + r"|номер(?:а|у|ом)?\s+(?:кузов[ау]|шас[іи])|кузовн(?:ий|ой|ого|ому)\s+номер|vehicle\s+identification\s+number|chassis\s+number)"
+    bare = r"(?:в[іиiеэ]н|в[іиi]к|вінк|винк)"
+    identifier = r"(?:" + explicit + "|" + bare + r")"
+    # Do not volunteer the code when the customer explicitly says not to send it.
+    if re.search(r"\b(?:не\s+(?:скин\w*|скидай\w*|скид\w*|надсила\w*|над[іи]шл\w*|відправ\w*|отправ\w*|присыла\w*|пришл\w*|да[йт]\w*|треба|потрібно|потрібен|нужен|нужно|надо|хочу)|без\s+" + identifier + r")\b", text):
         return False
-    if re.search(r"\b(?:vin|в[іи]н[\s-]*код)\s+не\s+(?:треба|потрібен|потрібно)", text):
+    if re.search(r"\b" + identifier + r"\s+не\s+(?:треба|потрібен|потрібно|нужен|нужно|надо)\b", text):
         return False
-    request = r"(?:скин\w*|скін\w*|над[іи]шл\w*|надсила\w*|відправ\w*|отправ\w*|да[йт]\w*|напиш\w*|покаж\w*|повідом\w*|скажи\w*|скажіть|підкаж\w*|можна|можете|можеш|який|потрібен|потрібно|цікавить|хочу)"
-    middle = r"[\s,]*(?:(?:мені|нам|будь[ -]ласка|ваш|його|цей|цієї машини|авто)[\s,]+)*"
-    if re.search(r"\b" + request + middle + r"\b" + term + r"\b", text):
+    if re.search(r"\b(?:don[' ]?t|do not|no need to)\s+(?:send|share|provide)\s+(?:the\s+)?" + identifier + r"\b", text):
+        return False
+    if re.search(r"\b" + explicit + r"\b", text):
         return True
-    if re.search(r"\b" + term + r"[\s,]+(?:(?:будь[ -]ласка|можна|скин\w*|потрібен|цікавить)\b)", text):
+    # Single word requests including the owner's reported spelling errors.
+    if re.fullmatch(r"[\s!?.,:;]*(?:" + bare + r")[\s!?.,:;]*", text):
         return True
-    if re.fullmatch(r"(?:доброго дня|добрий день|вітаю|привіт)[\s,.!]+" + term + r"[\s!?.,]*", text):
+    # Russian 'вин' / 'вен' does not have the Ukrainian pronoun meaning.
+    if re.search(r"\bв[иеэ]н\b", text):
         return True
-    bare_request = r"(?:скин\w*|скін\w*|над[іи]шл\w*|відправ\w*|отправ\w*|напиш\w*|да[йт]\w*|можна)"
-    return bool(re.search(r"\b" + bare_request + middle + r"в[іи]н(?:[\s!?.,]*$|[\s,]+будь[ -]ласка[\s!?.,]*$)", text))
+    # Ukrainian 'він' is a common pronoun; require request context, rather
+    # than sending a VIN to 'він на ходу?' or 'він заводиться?'.
+    car = r"(?:(?:цього|даного|даної|цієї|того|тої|этого|данного|этой|данной)\s+)?(?:автомобіля|автомобиля|авто|машини|машины|транспортного\s+засобу)"
+    if re.search(r"\bв[іиi]н\s+" + car + r"\b", text):
+        return True
+    send = r"(?:скин\w*|скін\w*|скида\w*|над[іи]шл\w*|надсила\w*|відправ\w*|отправ\w*|пришл\w*|присыла\w*|напиш\w*|да[йт]\w*|покаж\w*|підкаж\w*|скаж\w*|отрима\w*|дізна\w*|узна\w*|получ\w*|можна|можно|цікавить|интересует|send|share|provide)"
+    filler = r"[\s,.:;]*(?:(?:будь[ -]ласка|пожалуйста|мені|мне|нам|ваш|його|его|цей|этот|прошу|please|the|me|a)[\s,.:;]+)*"
+    trailing = r"(?:[\s!?.,:;]*$|[\s,]+(?:будь[ -]ласка|пожалуйста|please)\b|[\s,]+(?:і|й|та|и|and|а також)\s+(?:яка\s+)?(?:цін[ауи]|вартість|стоимость|пробіг|пробег|фото)\b)"
+    if re.search(r"\b" + send + filler + r"\b" + bare + trailing, text):
+        return True
+    reverse = r"(?:скинь(?:те)?|скинути|скинуть|над[іи]шли(?:те)?|надіслати|надсилайте|відправ(?:те|ити|ляйте)|отправьте|отправить|пришлите|напишіть|напишите|дайте|покажіть|покажите|скажіть|скажите|можна|можно|цікавить|интересует)"
+    if re.search(r"\b" + bare + filler + r"\b(?:прошу\s+|будь[ -]ласка\s+|пожалуйста\s+)?" + reverse + r"\b", text):
+        return True
+    if re.search(r"\b" + bare + r"[\s,]+(?:будь[ -]ласка|пожалуйста|please)(?:[\s!?.,:;]*$|[\s,]+(?:і|й|та|и|and)\s+(?:цін[ауи]|вартість|стоимость|пробіг|пробег|фото)\b)", text):
+        return True
+    # Greeting followed by a short VIN request.
+    return bool(re.fullmatch(r"(?:доброго\s+дня|добрий\s+день|добрый\s+день|здравствуйте|вітаю|привіт|привет|hello|hi)[\s,.!]+" + bare + r"[\s!?.,:;]*", text))
 
 def vin_listing_keyboard(data, token, rec):
     rows = []
