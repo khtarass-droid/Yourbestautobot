@@ -555,11 +555,17 @@ async def prep_callback(update, context):
     )
 
 
+ROAD_PHOTO_CAPTION = "🇺🇸 Фото авто в Америці"
+
+
 async def upload_new(context, s, topic):
+    road = s.get("mode") == "road" or (
+        s.get("mode") == "add" and s.get("origin") == "road"
+    )
     start = s.get("uploaded", int(bool(s.get("reuse"))))
     while start < len(s["media"]):
         chunk = s["media"][start : start + 10]
-        await upload_media_to_topic(context, topic["topic_id"], chunk)
+        await upload_media_to_topic(context, topic["topic_id"], chunk, ROAD_PHOTO_CAPTION if road else None)
         start += len(chunk)
         s["uploaded"] = start
 
@@ -1125,11 +1131,11 @@ async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Додано: {count}/{MAX_MEDIA}", reply_markup=CREATE_KEYBOARD)
 
 
-async def send_single_media_to_topic(context: ContextTypes.DEFAULT_TYPE, topic_id, media_item):
+async def send_single_media_to_topic(context: ContextTypes.DEFAULT_TYPE, topic_id, media_item, photo_caption=None):
     kind, file_id = media_item
     if kind == "photo":
         await context.bot.send_photo(
-            chat_id=HISTORY_CHAT_ID, photo=file_id, message_thread_id=topic_id
+            chat_id=HISTORY_CHAT_ID, photo=file_id, caption=photo_caption, message_thread_id=topic_id
         )
     elif kind == "video":
         await context.bot.send_video(
@@ -1137,23 +1143,25 @@ async def send_single_media_to_topic(context: ContextTypes.DEFAULT_TYPE, topic_i
         )
 
 
-async def upload_media_to_topic(context: ContextTypes.DEFAULT_TYPE, topic_id, media):
+async def upload_media_to_topic(context: ContextTypes.DEFAULT_TYPE, topic_id, media, photo_caption=None):
     if not media:
         return
     index = 0
     while index < len(media):
         remaining_count = len(media) - index
         if remaining_count == 1:
-            await send_single_media_to_topic(context, topic_id, media[index])
+            await send_single_media_to_topic(context, topic_id, media[index], photo_caption)
             index += 1
             await asyncio.sleep(0.5)
             continue
         batch_size = min(10, remaining_count)
         batch = media[index : index + batch_size]
         group = []
+        caption = photo_caption
         for kind, file_id in batch:
             if kind == "photo":
-                group.append(InputMediaPhoto(media=file_id))
+                group.append(InputMediaPhoto(media=file_id, caption=caption))
+                caption = None
             elif kind == "video":
                 group.append(InputMediaVideo(media=file_id))
         if group:
@@ -1953,6 +1961,44 @@ async def archive_callback(update, context):
         )
 
 
+async def usa_caption(update, context):
+    msg = update.message
+    if not msg or not update.effective_user or update.effective_user.id not in ADMIN_IDS:
+        return
+    if msg.chat_id != HISTORY_NUMERIC_ID:
+        if msg.chat.type == "private":
+            await msg.reply_text("У гілці історії відповідай командою /usa на перше фото альбому.")
+        return
+    photo = msg.reply_to_message
+    if (not photo or not photo.photo or photo.chat_id != msg.chat_id
+            or photo.message_thread_id != msg.message_thread_id
+            or not photo.from_user or photo.from_user.id != context.bot.id):
+        await msg.reply_text("Вибери перше фото, яке опублікував бот, і відповідай на нього /usa.")
+        return
+    album = photo.media_group_id or str(photo.message_id)
+    done = context.bot_data.setdefault("usa_albums", set())
+    old_captions = {
+        "🇺🇸 Фото авто США", "🇺🇸 Фото авто з США",
+        "🇺🇸 Фотографії авто в США", "🇺🇸 Американські фото автомобіля",
+    }
+    if photo.caption not in old_captions and (photo.caption or album in done):
+        await msg.reply_text("Підпис уже є. Змін не внесено.")
+        return
+    try:
+        await context.bot.edit_message_caption(
+            chat_id=msg.chat_id, message_id=photo.message_id, caption=ROAD_PHOTO_CAPTION
+        )
+    except Exception:
+        log.exception("Не вдалося підписати фото")
+        await msg.reply_text("Не вдалося додати підпис. Перевір фото й права бота.")
+        return
+    done.add(album)
+    try:
+        await msg.delete()
+    except Exception:
+        log.info("Підпис додано, команда залишилась у гілці.")
+
+
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is empty")
@@ -1965,6 +2011,7 @@ def main():
     threading.Thread(target=run_web_server, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("usa", usa_caption))
     app.add_handler(CommandHandler("chatid", chatid))
     app.add_handler(CommandHandler("initdb", initdb))
     app.add_handler(CommandHandler("updateprep", updateprep))
