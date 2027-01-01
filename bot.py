@@ -863,26 +863,96 @@ def vin_requested(text):
     bare_request = r"(?:скин\w*|скін\w*|над[іи]шл\w*|відправ\w*|отправ\w*|напиш\w*|да[йт]\w*|можна)"
     return bool(re.search(r"\b" + bare_request + middle + r"в[іи]н(?:[\s!?.,]*$|[\s,]+будь[ -]ласка[\s!?.,]*$)", text))
 
+def vin_listing_keyboard(data, token, rec):
+    rows = []
+    vin = vehicle_vin(data, token)
+    if vin:
+        rows.append([InlineKeyboardButton(
+            f"📋 VIN: {vin}", api_kwargs={"copy_text": {"text": vin}}
+        )])
+    rows.append([InlineKeyboardButton(
+        "✏️ Змінити / видалити VIN" if vin else "➕ Внести VIN",
+        callback_data=f"vin:edit:{token}"
+    )])
+    url = telegram_post_url(rec.get("chat"), rec.get("message"))
+    if url:
+        rows.append([InlineKeyboardButton("🔗 Відкрити оголошення", url=url)])
+    if rec.get("history_url"):
+        rows.append([InlineKeyboardButton("📸 Фото та відео", url=rec["history_url"])])
+    return InlineKeyboardMarkup(rows)
+
+async def send_vin_listing_card(message, bot, data, token, rec):
+    from telegram.error import RetryAfter
+    keyboard = vin_listing_keyboard(data, token, rec)
+    for attempt in range(3):
+        try:
+            try:
+                # Omit caption override to retain current channel text and formatting.
+                await bot.copy_message(
+                    chat_id=message.chat_id,
+                    from_chat_id=rec["chat"],
+                    message_id=rec["message"],
+                    reply_markup=keyboard,
+                )
+                return
+            except RetryAfter:
+                raise
+            except TelegramError:
+                log.warning("VIN card live copy failed for %s", token)
+                kind = rec.get("kind")
+                if kind in ("photo", "video") and rec.get("file"):
+                    send = bot.send_video if kind == "video" else bot.send_photo
+                    await send(
+                        chat_id=message.chat_id,
+                        **{kind: rec["file"]},
+                        caption=rec.get("caption", ""),
+                        parse_mode=rec.get("parse_mode"),
+                        reply_markup=keyboard,
+                    )
+                    return
+                break
+        except RetryAfter as exc:
+            if attempt == 2:
+                raise
+            wait = exc.retry_after
+            await asyncio.sleep((wait.total_seconds() if hasattr(wait, "total_seconds") else wait) + 1)
+        except TelegramError:
+            log.warning("VIN card saved media failed for %s", token)
+            break
+    # If neither copy nor cached media works, retain the unique listing link
+    # and private VIN controls, with saved details instead of a title-only list.
+    await message.reply_text(
+        rec.get("caption") or rec.get("name", token),
+        parse_mode=rec.get("parse_mode"),
+        reply_markup=keyboard,
+    )
+
 async def vin_menu(message, bot, page=0):
     data = await load_preps(bot)
     items = active_vin_listings(data)
     size = 12
     page = max(0, min(page, max(0, (len(items)-1)//size)))
-    rows = [[InlineKeyboardButton(
-        ("✅ " if vehicle_vin(data, token) else "➕ ") + rec.get("name", token)[:48],
-        callback_data=f"vin:view:{token}"
-    )] for token, rec in items[page*size:(page+1)*size]]
+    if not items:
+        return await message.reply_text("🔐 VIN автомобілів. Немає активних авто.")
+    pages = (len(items)+size-1)//size
+    await message.reply_text(
+        f"🔐 VIN автомобілів ({len(items)}) • сторінка {page+1}/{pages}. "
+        "Натисни на рядок з VIN, щоб скопіювати код. Ці картки бачиш тільки ти."
+    )
+    batch = items[page*size:(page+1)*size]
+    for index, (token, rec) in enumerate(batch):
+        await send_vin_listing_card(message, bot, data, token, rec)
+        if index+1 < len(batch):
+            await asyncio.sleep(1.1)
     nav = []
     if page:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"vin:page:{page-1}"))
+        nav.append(InlineKeyboardButton("⬅️ Попередня", callback_data=f"vin:page:{page-1}"))
     if (page+1)*size < len(items):
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"vin:page:{page+1}"))
+        nav.append(InlineKeyboardButton("Наступна ➡️", callback_data=f"vin:page:{page+1}"))
     if nav:
-        rows.append(nav)
-    await message.reply_text(
-        f"🔐 VIN автомобілів ({len(items)}). Обери авто. Цей список бачиш тільки ти.",
-        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
-    )
+        await message.reply_text(
+            f"Сторінка {page+1}/{pages}", reply_markup=InlineKeyboardMarkup([nav])
+        )
 
 async def vin_card(message, data, token):
     rec = listing_records(data).get(token)
@@ -896,7 +966,7 @@ async def vin_card(message, data, token):
     url = telegram_post_url(rec.get("chat"), rec.get("message"))
     if url:
         rows.append([InlineKeyboardButton("🔗 Відкрити оголошення", url=url)])
-    rows.append([InlineKeyboardButton("✏️ Внести / змінити VIN", callback_data=f"vin:edit:{token}")])
+    rows.append([InlineKeyboardButton("✏️ Змінити / видалити VIN" if vin else "➕ Внести VIN", callback_data=f"vin:edit:{token}")])
     rows.append([InlineKeyboardButton("⬅️ До списку VIN", callback_data="vin:page:0")])
     name = html.escape(rec.get("name", "Автомобіль"))
     text = f"🚘 <b>{name}</b>\nVIN: <code>{vin}</code>" if vin else f"🚘 <b>{name}</b>\nVIN: не внесений"
