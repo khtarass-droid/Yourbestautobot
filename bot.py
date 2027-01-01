@@ -671,6 +671,8 @@ async def publish_preparation(context, session):
             reply_markup=await listing_keyboard(bot, topic["history_url"], token),
         )
         register_listing(data, token, post, kind, fid, caption, None, topic)
+        if "vin" in s:
+            store_vin(data, token, s["vin"])
         item.update(
             topic=topic,
             stage="road" if mode == "road" else "prep",
@@ -795,10 +797,187 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         ["🚧 Нове авто у підготовці"],
         ["📋 Авто у підготовці"],
         ["✅ Перенести у продані"],
+        ["🔐 VIN автомобілів"],
     ],
     resize_keyboard=True,
 )
 CREATE_KEYBOARD = ReplyKeyboardMarkup([["🚀 Опублікувати"], ["❌ Скасувати"]], resize_keyboard=True)
+VIN_MENU = "🔐 VIN автомобілів"
+VIN_SKIP = "Пропустити VIN"
+VIN_CLEAR = "Видалити VIN"
+VIN_CANCEL = "Скасувати VIN"
+
+def normalize_vin(text):
+    value = (text or "").strip().upper()
+    return value if re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", value) and any(c.isdigit() for c in value) else None
+
+def vehicle_vin(data, token):
+    return normalize_vin(data.get("_vehicle_vins", {}).get(token.split("_", 1)[1], ""))
+
+def store_vin(data, token, value):
+    records = data.setdefault("_vehicle_vins", {})
+    key = token.split("_", 1)[1]
+    if value:
+        records[key] = value
+    else:
+        records.pop(key, None)
+
+def is_active_listing(data, token, record):
+    if not record or record.get("archive_id") or record.get("archive_done"):
+        return False
+    key = token.split("_", 1)[1]
+    item = data.get(key)
+    if item:
+        return stage(item) in ("road", "prep", "sale") and current_token(key, item) == token
+    return token.startswith("s_")
+
+def active_vin_listings(data):
+    return sorted(
+        ((token, rec) for token, rec in listing_records(data).items()
+         if re.fullmatch(r"[rps]_\d+", token) and is_active_listing(data, token, rec)),
+        key=lambda pair: pair[1].get("message", 0), reverse=True,
+    )
+
+def vin_requested(text):
+    if not text:
+        return False
+    text = text.casefold().replace("’", "'").replace("ʼ", "'")
+    text = re.sub(r"[–—]", "-", text)
+    # A standalone VIN / він / вин is a request. In sentences, avoid
+    # treating the ordinary Ukrainian pronoun "він" as a VIN request.
+    term = r"(?:vin(?:[\s-]*код)?|в[іи]н[\s-]*код|номер[аи]? кузова)"
+    if re.fullmatch(r"[\s!?.,]*(?:(?:в[іи]н)|" + term + r")[\s!?.,]*", text):
+        return True
+    if re.search(r"\b(?:не\s+(?:скин\w*|скидай\w*|надсила\w*|над[іи]шл\w*|відправ\w*|да[йт]\w*|треба|потрібно|потрібен)|без\s+vin)\b", text):
+        return False
+    if re.search(r"\b(?:vin|в[іи]н[\s-]*код)\s+не\s+(?:треба|потрібен|потрібно)", text):
+        return False
+    request = r"(?:скин\w*|скін\w*|над[іи]шл\w*|надсила\w*|відправ\w*|отправ\w*|да[йт]\w*|напиш\w*|покаж\w*|повідом\w*|скажи\w*|скажіть|підкаж\w*|можна|можете|можеш|який|потрібен|потрібно|цікавить|хочу)"
+    middle = r"[\s,]*(?:(?:мені|нам|будь[ -]ласка|ваш|його|цей|цієї машини|авто)[\s,]+)*"
+    if re.search(r"\b" + request + middle + r"\b" + term + r"\b", text):
+        return True
+    if re.search(r"\b" + term + r"[\s,]+(?:(?:будь[ -]ласка|можна|скин\w*|потрібен|цікавить)\b)", text):
+        return True
+    if re.fullmatch(r"(?:доброго дня|добрий день|вітаю|привіт)[\s,.!]+" + term + r"[\s!?.,]*", text):
+        return True
+    bare_request = r"(?:скин\w*|скін\w*|над[іи]шл\w*|відправ\w*|отправ\w*|напиш\w*|да[йт]\w*|можна)"
+    return bool(re.search(r"\b" + bare_request + middle + r"в[іи]н(?:[\s!?.,]*$|[\s,]+будь[ -]ласка[\s!?.,]*$)", text))
+
+async def vin_menu(message, bot, page=0):
+    data = await load_preps(bot)
+    items = active_vin_listings(data)
+    size = 12
+    page = max(0, min(page, max(0, (len(items)-1)//size)))
+    rows = [[InlineKeyboardButton(
+        ("✅ " if vehicle_vin(data, token) else "➕ ") + rec.get("name", token)[:48],
+        callback_data=f"vin:view:{token}"
+    )] for token, rec in items[page*size:(page+1)*size]]
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"vin:page:{page-1}"))
+    if (page+1)*size < len(items):
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"vin:page:{page+1}"))
+    if nav:
+        rows.append(nav)
+    await message.reply_text(
+        f"🔐 VIN автомобілів ({len(items)}). Обери авто. Цей список бачиш тільки ти.",
+        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+    )
+
+async def vin_card(message, data, token):
+    rec = listing_records(data).get(token)
+    if not is_active_listing(data, token, rec):
+        return await message.reply_text("Оголошення вже не актуальне. Відкрий список VIN ще раз.")
+    vin = vehicle_vin(data, token)
+    rows = []
+    if vin:
+        # Telegram Bot API copy_text button; PTB 21.6 passes it through api_kwargs.
+        rows.append([InlineKeyboardButton("📋 Скопіювати VIN", api_kwargs={"copy_text": {"text": vin}})])
+    url = telegram_post_url(rec.get("chat"), rec.get("message"))
+    if url:
+        rows.append([InlineKeyboardButton("🔗 Відкрити оголошення", url=url)])
+    rows.append([InlineKeyboardButton("✏️ Внести / змінити VIN", callback_data=f"vin:edit:{token}")])
+    rows.append([InlineKeyboardButton("⬅️ До списку VIN", callback_data="vin:page:0")])
+    name = html.escape(rec.get("name", "Автомобіль"))
+    text = f"🚘 <b>{name}</b>\nVIN: <code>{vin}</code>" if vin else f"🚘 <b>{name}</b>\nVIN: не внесений"
+    await message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+
+async def vin_callback(update, context):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS or not q.message or q.message.chat.type != "private":
+        return await q.answer("Доступ обмежено", show_alert=True)
+    await q.answer()
+    _, action, token = q.data.split(":")
+    context.user_data.pop("vin_target", None)
+    try:
+        if action == "page":
+            return await vin_menu(q.message, context.bot, int(token))
+        data = await load_preps(context.bot)
+        if action == "view":
+            return await vin_card(q.message, data, token)
+        if not is_active_listing(data, token, listing_records(data).get(token)):
+            return await q.message.reply_text("Оголошення вже не актуальне.")
+        context.user_data["vin_target"] = token
+        await q.message.reply_text(
+            "Введи VIN (17 символів). Він не потрапить у публічний опис.",
+            reply_markup=ReplyKeyboardMarkup([[VIN_CLEAR], [VIN_CANCEL]], resize_keyboard=True),
+        )
+    except Exception:
+        log.exception("VIN menu failed")
+        await q.message.reply_text("Не вдалося відкрити VIN. Спробуй ще раз.")
+
+async def handle_admin_vin(update, context, text):
+    msg = update.message
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS or update.effective_chat.type != "private":
+        return False
+    if text == VIN_MENU:
+        context.user_data.pop("vin_target", None)
+        await vin_menu(msg, context.bot)
+        return True
+    target = context.user_data.get("vin_target")
+    if target:
+        if text in (VIN_CANCEL, "❌ Скасувати"):
+            context.user_data.pop("vin_target", None)
+            await msg.reply_text("Скасовано.", reply_markup=MAIN_KEYBOARD)
+            return True
+        value = normalize_vin(text)
+        if not value and text != VIN_CLEAR:
+            await msg.reply_text("Введи 17 символів VIN або натисни «Скасувати VIN».")
+            return True
+        try:
+            data = await load_preps(context.bot)
+            if not is_active_listing(data, target, listing_records(data).get(target)):
+                context.user_data.pop("vin_target", None)
+                await msg.reply_text("Оголошення вже не актуальне.", reply_markup=MAIN_KEYBOARD)
+                return True
+            store_vin(data, target, value)
+            await save_preps(context.bot, data)
+            context.user_data.pop("vin_target", None)
+            await msg.reply_text("✅ VIN збережено приватно." if value else "✅ VIN видалено.", reply_markup=MAIN_KEYBOARD)
+            await vin_card(msg, data, target)
+        except Exception:
+            log.exception("VIN save failed")
+            await msg.reply_text("Не підтверджено збереження VIN. Спробуй ще раз.")
+        return True
+    session = sessions.get(uid)
+    if session and session.get("awaiting_vin"):
+        if text == "❌ Скасувати":
+            return False
+        value = normalize_vin(text)
+        if not value and text != VIN_SKIP:
+            await msg.reply_text("Введи VIN із 17 символів або натисни «Пропустити VIN».")
+            return True
+        session["vin"] = value
+        session["awaiting_vin"] = False
+        await msg.reply_text(
+            "✅ VIN буде збережено приватно. Натисни «🚀 Опублікувати»." if value else
+            "VIN пропущено. Натисни «🚀 Опублікувати».",
+            reply_markup=CREATE_KEYBOARD,
+        )
+        return True
+    return False
+
 
 
 def format_user_caption(user_caption):
@@ -915,6 +1094,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await handle_admin_reply(update, context):
         return
     text = (update.message.text or "").strip()
+    try:
+        if await handle_admin_vin(update, context, text):
+            return
+    except Exception:
+        log.exception("VIN admin action failed")
+        return await update.message.reply_text("Не вдалося виконати дію з VIN. Спробуй ще раз.")
     if text == ROAD_NEW:
         try:
             road_channel()
@@ -997,6 +1182,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "До головного фото або відео потрібно додати текст оголошення."
             )
             return
+        if session.get("mode") in (None, "road", "prep") and "vin" not in session:
+            session["awaiting_vin"] = True
+            return await update.message.reply_text(
+                "Введи VIN автомобіля (17 символів). Його бачитимеш лише ти. Клієнту бот надішле VIN лише на прохання.",
+                reply_markup=ReplyKeyboardMarkup([[VIN_SKIP], ["❌ Скасувати"]], resize_keyboard=True),
+            )
         await update.message.reply_text("⏳ Створюю історію автомобіля та публікую оголошення...")
         try:
             if session.get("mode") in ("prep", "add", "sale", "road", "move", "edit"):
@@ -1223,6 +1414,8 @@ async def publish_post(context: ContextTypes.DEFAULT_TYPE, session, data=None):
     else:
         raise RuntimeError("Невідомий тип головного медіафайлу.")
     register_listing(data, token, posted, first_type, first_file, caption, "HTML", topic_info)
+    if "vin" in session:
+        store_vin(data, token, session["vin"])
     if session.get("mode") != "sale":
         await save_preps(context.bot, data)
     log.info("Main post published: %s", posted.message_id)
@@ -1540,6 +1733,7 @@ async def start_customer(update, context, token):
 async def customer_message(update, context):
     user = update.effective_user
     message = update.message
+    auto_vin = None
     try:
         data = await load_preps(context.bot)
         token = customer_records(data).get(str(user.id))
@@ -1550,20 +1744,29 @@ async def customer_message(update, context):
             )
             return
         recipient = inbox_admin()
+        requested = is_active_listing(data, token, record) and vin_requested(message.text)
+        needs_approval = requested and token.startswith(("r_", "p_"))
+        if requested and token.startswith("s_"):
+            value = vehicle_vin(data, token)
+            if value:
+                await message.reply_text(f"VIN автомобіля:\n<code>{value}</code>", parse_mode="HTML")
+                auto_vin = value
         await show_listing(context.bot, recipient, record)
         name = user.full_name
         if user.username:
             name += f" (@{user.username})"
         header = f"🔔 НОВЕ ЗВЕРНЕННЯ КЛІЄНТА\n\n👤 {name}\n"
-        keyboard = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "💬 ВІДПОВІСТИ КЛІЄНТУ", callback_data=f"inbox:{user.id}:{token}"
-                    )
-                ]
-            ]
-        )
+        if auto_vin:
+            header += f"✅ Автоматична відповідь бота:\nVIN автомобіля: {auto_vin}\n"
+        rows = [[InlineKeyboardButton(
+            "💬 ВІДПОВІСТИ КЛІЄНТУ", callback_data=f"inbox:{user.id}:{token}"
+        )]]
+        if needs_approval:
+            header += "🔐 Клієнт запросив VIN. Потрібне твоє підтвердження.\n"
+            rows.insert(0, [InlineKeyboardButton(
+                "✅ НАДАТИ VIN", callback_data=f"vinshare:{user.id}:{token}:{message.message_id}"
+            )])
+        keyboard = InlineKeyboardMarkup(rows)
         if message.text and len((header + "\n💬 " + message.text).encode("utf-16-le")) // 2 <= 4096:
             await context.bot.send_message(
                 recipient, header + "\n💬 " + message.text, reply_markup=keyboard
@@ -1573,11 +1776,67 @@ async def customer_message(update, context):
                 recipient, header + "\n📎 Повідомлення клієнта нижче.", reply_markup=keyboard
             )
             await context.bot.copy_message(recipient, user.id, message.message_id)
-        await message.reply_text("✅ Ваше повідомлення надіслано.")
+        if not auto_vin:
+            await message.reply_text("✅ Ваше повідомлення надіслано.")
     except Exception:
         log.exception("Customer inquiry failed")
-        await message.reply_text("Не вдалося підтвердити надсилання. Спробуйте пізніше.")
+        await message.reply_text(
+            "VIN надіслано. Не вдалося передати звернення продавцю. Спробуйте пізніше."
+            if auto_vin else "Не вдалося підтвердити надсилання. Спробуйте пізніше."
+        )
 
+
+async def approve_customer_vin(update, context):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS or not q.message or q.message.chat.type != "private":
+        return await q.answer("Доступ обмежено", show_alert=True)
+    _, customer, token, request_id = q.data.split(":")
+    # Each approval is tied to one exact customer, listing and inbound message.
+    receipt = f"{customer}:{token}:{request_id}"
+    try:
+        data = await load_preps(context.bot)
+        record = listing_records(data).get(token)
+        if (
+            not token.startswith(("r_", "p_"))
+            or not is_active_listing(data, token, record)
+            or customer_records(data).get(customer) != token
+        ):
+            return await q.answer("Авто або звернення змінилося. Відповідай вручну.", show_alert=True)
+        confirmed = data.get("_vin_share_receipts", {})
+        recently_sent = context.bot_data.setdefault("_vin_recent_shares", set())
+        if receipt in confirmed or receipt in recently_sent:
+            return await q.answer("VIN уже надіслано.", show_alert=True)
+        value = vehicle_vin(data, token)
+        if not value:
+            await q.answer("VIN ще не внесено.", show_alert=True)
+            return await q.message.reply_text(
+                "Спочатку внеси VIN автомобіля. Після збереження натисни «НАДАТИ VIN» у зверненні ще раз.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "✏️ Внести VIN", callback_data=f"vin:edit:{token}"
+                )]]),
+            )
+        await q.answer()
+        await context.bot.send_message(
+            int(customer), f"VIN автомобіля:\n<code>{value}</code>", parse_mode="HTML"
+        )
+        recently_sent.add(receipt)
+        data.setdefault("_vin_share_receipts", {})[receipt] = True
+        try:
+            await save_preps(context.bot, data)
+        except Exception:
+            log.exception("VIN approval receipt save failed")
+        try:
+            await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💬 ВІДПОВІСТИ КЛІЄНТУ", callback_data=f"inbox:{customer}:{token}")]
+            ]))
+        except TelegramError:
+            log.warning("Could not remove VIN approval button", exc_info=True)
+        await q.message.reply_text(
+            f"✅ VIN надіслано клієнту.\n{record.get('name', '')}\nVIN: {value}"
+        )
+    except Exception:
+        log.exception("VIN approval failed")
+        await q.message.reply_text("Не вдалося підтвердити надсилання VIN. Перевір звернення.")
 
 async def inbox_reply(update, context):
     q = update.callback_query
@@ -2026,7 +2285,11 @@ def main():
         CallbackQueryHandler(withdraw, pattern="^(withdraw|confirmdrop|keep):(road|prep):[0-9]+$")
     )
     app.add_handler(CallbackQueryHandler(archive_callback, pattern="^archive:"))
+    app.add_handler(CallbackQueryHandler(vin_callback, pattern=r"^vin:(?:(?:view|edit):[rps]_\d+|page:\d+)$"))
     app.add_handler(CallbackQueryHandler(inbox_reply, pattern="^inbox:[0-9]+:[rps]_[0-9]+$"))
+    app.add_handler(CallbackQueryHandler(
+        approve_customer_vin, pattern=r"^vinshare:[0-9]+:[rp]_[0-9]+:[0-9]+$"
+    ))
     app.add_handler(
         CallbackQueryHandler(prep_callback, pattern="^prep:(add|sale|edit|move|count):[0-9]+$")
     )
