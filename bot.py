@@ -868,10 +868,10 @@ def vin_listing_keyboard(data, token, rec):
     vin = vehicle_vin(data, token)
     if vin:
         rows.append([InlineKeyboardButton(
-            f"📋 VIN: {vin}", api_kwargs={"copy_text": {"text": vin}}
+            f"✅ VIN: {vin}", api_kwargs={"copy_text": {"text": vin}}
         )])
     rows.append([InlineKeyboardButton(
-        "✏️ Змінити / видалити VIN" if vin else "➕ Внести VIN",
+        "✏️ Змінити / видалити VIN" if vin else "➕ VIN не внесено — внести",
         callback_data=f"vin:edit:{token}"
     )])
     url = telegram_post_url(rec.get("chat"), rec.get("message"))
@@ -966,7 +966,7 @@ async def vin_card(message, data, token):
     url = telegram_post_url(rec.get("chat"), rec.get("message"))
     if url:
         rows.append([InlineKeyboardButton("🔗 Відкрити оголошення", url=url)])
-    rows.append([InlineKeyboardButton("✏️ Змінити / видалити VIN" if vin else "➕ Внести VIN", callback_data=f"vin:edit:{token}")])
+    rows.append([InlineKeyboardButton("✏️ Змінити / видалити VIN" if vin else "➕ VIN не внесено — внести", callback_data=f"vin:edit:{token}")])
     rows.append([InlineKeyboardButton("⬅️ До списку VIN", callback_data="vin:page:0")])
     name = html.escape(rec.get("name", "Автомобіль"))
     text = f"🚘 <b>{name}</b>\nVIN: <code>{vin}</code>" if vin else f"🚘 <b>{name}</b>\nVIN: не внесений"
@@ -979,18 +979,33 @@ async def vin_callback(update, context):
     await q.answer()
     _, action, token = q.data.split(":")
     context.user_data.pop("vin_target", None)
+    context.user_data.pop("vin_edit_origin", None)
     try:
         if action == "page":
             return await vin_menu(q.message, context.bot, int(token))
         data = await load_preps(context.bot)
         if action == "view":
             return await vin_card(q.message, data, token)
-        if not is_active_listing(data, token, listing_records(data).get(token)):
+        rec = listing_records(data).get(token)
+        if not is_active_listing(data, token, rec):
             return await q.message.reply_text("Оголошення вже не актуальне.")
         context.user_data["vin_target"] = token
+        # Refresh this exact private card on open and after the database save.
+        # Old messages may display stale buttons until the owner selects them.
+        context.user_data["vin_edit_origin"] = (q.message.chat.id, q.message.message_id)
+        try:
+            await q.edit_message_reply_markup(reply_markup=vin_listing_keyboard(data, token, rec))
+        except TelegramError:
+            log.debug("VIN card already current or unavailable for edit", exc_info=True)
+        current = vehicle_vin(data, token)
+        name = html.escape(rec.get("name", "Автомобіль"))
+        status = f"✅ Поточний VIN: <code>{current}</code>" if current else "➕ VIN ще не внесено"
+        actions = [[VIN_CLEAR], [VIN_CANCEL]] if current else [[VIN_CANCEL]]
         await q.message.reply_text(
+            f"🚘 <b>{name}</b>\n{status}\n\n"
             "Введи VIN (17 символів). Він не потрапить у публічний опис.",
-            reply_markup=ReplyKeyboardMarkup([[VIN_CLEAR], [VIN_CANCEL]], resize_keyboard=True),
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardMarkup(actions, resize_keyboard=True),
         )
     except Exception:
         log.exception("VIN menu failed")
@@ -1003,12 +1018,14 @@ async def handle_admin_vin(update, context, text):
         return False
     if text == VIN_MENU:
         context.user_data.pop("vin_target", None)
+        context.user_data.pop("vin_edit_origin", None)
         await vin_menu(msg, context.bot)
         return True
     target = context.user_data.get("vin_target")
     if target:
         if text in (VIN_CANCEL, "❌ Скасувати"):
             context.user_data.pop("vin_target", None)
+            context.user_data.pop("vin_edit_origin", None)
             await msg.reply_text("Скасовано.", reply_markup=MAIN_KEYBOARD)
             return True
         value = normalize_vin(text)
@@ -1017,13 +1034,26 @@ async def handle_admin_vin(update, context, text):
             return True
         try:
             data = await load_preps(context.bot)
-            if not is_active_listing(data, target, listing_records(data).get(target)):
+            rec = listing_records(data).get(target)
+            if not is_active_listing(data, target, rec):
                 context.user_data.pop("vin_target", None)
+                context.user_data.pop("vin_edit_origin", None)
                 await msg.reply_text("Оголошення вже не актуальне.", reply_markup=MAIN_KEYBOARD)
                 return True
             store_vin(data, target, value)
             await save_preps(context.bot, data)
             context.user_data.pop("vin_target", None)
+            origin = context.user_data.pop("vin_edit_origin", None)
+            # Only modify a card in the same verified private admin chat.
+            if origin and origin[0] == msg.chat_id:
+                try:
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=origin[0],
+                        message_id=origin[1],
+                        reply_markup=vin_listing_keyboard(data, target, rec),
+                    )
+                except TelegramError:
+                    log.warning("VIN saved but old card could not be refreshed", exc_info=True)
             await msg.reply_text("✅ VIN збережено приватно." if value else "✅ VIN видалено.", reply_markup=MAIN_KEYBOARD)
             await vin_card(msg, data, target)
         except Exception:
