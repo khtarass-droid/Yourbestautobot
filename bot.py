@@ -2031,3 +2031,15 @@ async def updatepin(update, context):
                 )
             ],
         ]
+    )
+    try:
+        await context.bot.edit_message_reply_markup(
+            chat_id="@yourbestauto1", message_id=401, reply_markup=keyboard
+        )
+        await update.message.reply_text("✅ Кнопки оновлено.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Помилка: {e}")
+
+
+if __name__ == "__main__":
+    main()
