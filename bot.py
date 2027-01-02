@@ -122,7 +122,7 @@ async def reply_with_prep_card(message, bot, key, item, record=None):
             ],
             [
                 InlineKeyboardButton(
-                    "🗑 Зняти оголошення", callback_data=f"withdraw:{stage(item)}:{key}"
+                    "🗑 Видалити оголошення", callback_data=f"withdraw:{stage(item)}:{key}"
                 )
             ],
         ]
@@ -356,6 +356,105 @@ async def watch_start(update, context, key):
     except Exception:
         log.exception("Watch start")
         await msg.reply_text("Не вдалося перевірити підписку. Спробуй ще раз.")
+
+
+async def watch_post_overlay(bot, q, follow_url):
+    """Bot API 10.4+ supports a private, temporary replacement of a channel post.
+    The public post is never edited. Raw API response avoids parsing newer
+    ephemeral Message fields with the pinned python-telegram-bot 21.6.
+    """
+    original = q.message
+    rows = []
+    for row in original.reply_markup.inline_keyboard:
+        rows.append([
+            InlineKeyboardButton("✅ ВИ СТЕЖИТЕ ЗА АВТО", url=follow_url)
+            if button.callback_data == q.data else button
+            for button in row
+        ])
+    payload = {
+        "ephemeral_message_parameters": {
+            "callback_query_id": q.id,
+            "replace_callback_query_message": True,
+        },
+        "reply_markup": InlineKeyboardMarkup(rows).to_dict(),
+    }
+    if original.photo or original.video:
+        kind = "photo" if original.photo else "video"
+        payload[kind] = original.photo[-1].file_id if original.photo else original.video.file_id
+        payload["caption"] = original.caption or ""
+        if original.caption_entities:
+            payload["caption_entities"] = [e.to_dict() for e in original.caption_entities]
+        if getattr(original, "show_caption_above_media", False):
+            payload["show_caption_above_media"] = True
+        method = "sendPhoto" if kind == "photo" else "sendVideo"
+    else:
+        payload["text"] = original.text or "✅ Ви стежите за авто."
+        if original.entities:
+            payload["entities"] = [e.to_dict() for e in original.entities]
+        method = "sendMessage"
+    await asyncio.wait_for(bot._post(method, data=payload), timeout=5)
+
+
+async def watch_post_callback(update, context):
+    q = update.callback_query
+    if not q.message or q.message.chat.type != "channel":
+        return await q.answer()
+    key = q.data.split(":")[1]
+    bot, uid = context.bot, str(q.from_user.id)
+    try:
+        data = await load_preps(bot)
+        item = data.get(key)
+        if not item or item.get("withdrawn"):
+            return await q.answer("Авто більше недоступне.", show_alert=True)
+        rec = listing_records(data).get("s_" + key, {})
+        if rec.get("archive_id") or rec.get("archive_done"):
+            return await q.answer("Це авто вже продано.", show_alert=True)
+        me = await bot.get_me()
+        follow_url = f"https://t.me/{me.username}?start=w_{key}"
+        # Stale posts must not display a fake current status; the existing
+        # /start flow still works for a car that has moved to the next stage.
+        if (stage(item) not in ("road", "prep")
+                or str(item.get("prep_chat")) != str(q.message.chat.id)
+                or item.get("prep_message") != q.message.message_id):
+            return await q.answer(url=follow_url, cache_time=0)
+        subs = item.setdefault("watch", {})
+        if uid not in subs:
+            # Bots cannot start a private conversation with a new user.
+            # Keep the previous deep link as the onboarding/failure fallback.
+            try:
+                chat = await asyncio.wait_for(bot.get_chat(int(uid)), timeout=3)
+                if chat.type != "private":
+                    return await q.answer(url=follow_url, cache_time=0)
+            except (TelegramError, asyncio.TimeoutError):
+                return await q.answer(url=follow_url, cache_time=0)
+            subs[uid] = "all" if stage(item) == "road" else "sale"
+            await save_preps(bot, data)
+            try:
+                await asyncio.wait_for(bot.send_message(
+                    chat_id=int(uid),
+                    text=f"✅ Ви стежите за автомобілем!\n\n{item['name']}\n\n"
+                         "Повідомимо про нові матеріали, зміну статусу та продаж.",
+                    reply_markup=watch_menu(key, item, uid),
+                ), timeout=4)
+            except (TelegramError, asyncio.TimeoutError):
+                # Don't claim a successful subscription when the bot cannot
+                # deliver even the confirmation. Use the established /start flow.
+                subs.pop(uid, None)
+                await save_preps(bot, data)
+                return await q.answer(url=follow_url, cache_time=0)
+        try:
+            await watch_post_overlay(bot, q, follow_url)
+        except Exception:
+            # Older clients/servers may not display the new overlay; the
+            # ordinary callback confirmation remains private and accurate.
+            log.warning("Personal watch display unavailable for %s", key, exc_info=True)
+        return await q.answer("✅ Ви стежите за цим авто", cache_time=0)
+    except Exception:
+        log.exception("Channel watch callback failed")
+        try:
+            await q.answer("Не вдалося перевірити підписку. Спробуйте ще раз.", show_alert=True)
+        except TelegramError:
+            pass
 
 
 async def watch_callback(update, context):
@@ -777,11 +876,74 @@ def move_keyboard():
     )
 
 
+FOLLOWERS_PAGE_SIZE = 12
+
+
+async def prep_followers(q, bot, key, item, page=0, edit=False):
+    """Read the active watchers of this specific car; never message them."""
+    subscribers = list(item.get("watch", {}).keys())
+    total = len(subscribers)
+    pages = max(1, (total + FOLLOWERS_PAGE_SIZE - 1) // FOLLOWERS_PAGE_SIZE)
+    page = min(max(0, page), pages - 1)
+    offset = page * FOLLOWERS_PAGE_SIZE
+
+    async def profile(uid):
+        try:
+            user_id = int(uid)
+            chat = await asyncio.wait_for(bot.get_chat(user_id), timeout=4)
+            # A person who started the bot has a private chat; don't resolve groups.
+            if getattr(chat, "type", None) != "private":
+                raise ValueError("Not a private chat")
+            name = " ".join(
+                part for part in (getattr(chat, "first_name", None),
+                                  getattr(chat, "last_name", None)) if part
+            ).strip()
+            username = getattr(chat, "username", None)
+            safe_name = html.escape(name[:140] or "Користувач")
+            if username and re.fullmatch(r"[A-Za-z0-9_]{1,64}", username):
+                return f'<a href="https://t.me/{username}">{safe_name}</a> (@{username})'
+            return f'<a href="tg://user?id={user_id}">{safe_name}</a> (ID {user_id})'
+        except (TelegramError, asyncio.TimeoutError, ValueError, TypeError):
+            return f"Профіль недоступний (ID {html.escape(str(uid))})"
+
+    start = offset
+    lines = [
+        "🔔 <b>ПІДПИСНИКИ АВТОМОБІЛЯ</b>",
+        f"{html.escape(str(item.get('name', 'Автомобіль'))[:200])} · №{key}",
+        f"Усього: <b>{total}</b>",
+        "",
+    ]
+    if not total:
+        lines.append("Поки ніхто не стежить за автомобілем.")
+    else:
+        profiles = await asyncio.gather(
+            *(profile(uid) for uid in subscribers[start:start + FOLLOWERS_PAGE_SIZE])
+        )
+        lines.extend(f"{start + i}. {record}" for i, record in enumerate(profiles, 1))
+    buttons = []
+    if pages > 1:
+        lines.extend(["", f"Сторінка {page + 1}/{pages}"])
+        if page:
+            buttons.append(InlineKeyboardButton("⬅️ Попередня", callback_data=f"prep:countpage:{key}:{page - 1}"))
+        if page + 1 < pages:
+            buttons.append(InlineKeyboardButton("Наступна ➡️", callback_data=f"prep:countpage:{key}:{page + 1}"))
+    markup = InlineKeyboardMarkup([buttons]) if buttons else None
+    options = dict(parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    if edit:
+        try:
+            return await q.edit_message_text("\n".join(lines), **options)
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
+            return
+    return await q.message.reply_text("\n".join(lines), **options)
+
+
 async def prep_callback(update, context):
     q = update.callback_query
     if q.from_user.id not in ADMIN_IDS or not q.message or q.message.chat.type != "private":
         return await q.answer("Доступ обмежено", show_alert=True)
-    _, mode, key = q.data.split(":")
+    _, mode, key, *extra = q.data.split(":")
     await q.answer()
     try:
         data = await load_preps(context.bot)
@@ -795,11 +957,9 @@ async def prep_callback(update, context):
         or (mode == "sale" and stage(item) != "prep")
     ):
         return await q.message.reply_text("Етап змінився. Відкрий список повторно.")
-    if mode == "count":
-        subs = list(item.get("watch", {}).values())
-        return await q.message.reply_text(
-            f"Усього підписників: {len(subs)}. Прибуття: {subs.count('arrive') + subs.count('all')}. Продаж: {subs.count('sale') + subs.count('all')}."
-        )
+    if mode in ("count", "countpage"):
+        page = int(extra[0]) if mode == "countpage" else 0
+        return await prep_followers(q, context.bot, key, item, page, edit=mode == "countpage")
     uid = q.from_user.id
     new_session(uid)
     s = sessions[uid]
@@ -1019,12 +1179,12 @@ async def withdraw(update, context):
         return await q.message.reply_text("Етап уже змінився.")
     if action == "withdraw":
         return await q.message.reply_text(
-            "Зняти " + item["name"] + " і скасувати підписки? Історія залишиться.",
+            "Видалити оголошення «" + item["name"] + "» і скасувати підписки? Історія залишиться.",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
                         InlineKeyboardButton(title, callback_data=f"{code}:{origin}:{key}")
-                        for title, code in [("Зняти", "confirmdrop"), ("Скасувати", "keep")]
+                        for title, code in [("Видалити", "confirmdrop"), ("Скасувати", "keep")]
                     ]
                 ]
             ),
@@ -1039,7 +1199,7 @@ async def withdraw(update, context):
     item.update(withdrawn=True, watch={}, pending={})
     await save_preps(context.bot, data)
     note = await cleanup(context.bot, data, key)
-    await q.edit_message_text(note or "Оголошення знято. Історію збережено.")
+    await q.edit_message_text(note or "Оголошення видалено. Історію збережено.")
 
 
 async def maintenance(update, context):
@@ -2087,7 +2247,7 @@ async def listing_keyboard(bot, history_url, token):
                     [
                         InlineKeyboardButton(
                             "🔔 СТЕЖИТИ ЗА АВТО",
-                            url=f"https://t.me/{me.username}?start=w_{token[2:]}",
+                            callback_data=f"watchpost:{token[2:]}",
                         )
                     ]
                 ]
@@ -2943,6 +3103,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(watch_callback, pattern="^watch:[0-9]+:(arrive|all|sale|off)$")
     )
+    app.add_handler(CallbackQueryHandler(watch_post_callback, pattern=r"^watchpost:[0-9]+$"))
     app.add_handler(
         CallbackQueryHandler(withdraw, pattern="^(withdraw|confirmdrop|keep):(road|prep):[0-9]+$")
     )
@@ -2953,7 +3114,7 @@ def main():
         approve_customer_vin, pattern=r"^vinshare:[0-9]+:[rp]_[0-9]+:[0-9]+$"
     ))
     app.add_handler(
-        CallbackQueryHandler(prep_callback, pattern="^prep:(add|sale|edit|move|count):[0-9]+$")
+        CallbackQueryHandler(prep_callback, pattern=r"^prep:(?:(?:add|sale|edit|move|count):[0-9]+|countpage:[0-9]+:[0-9]+)$")
     )
     app.add_handler(MessageHandler(
         filters.ChatType.SUPERGROUP & (filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION | filters.Document.ALL),
@@ -2994,7 +3155,7 @@ async def updatepin(update, context):
             [InlineKeyboardButton("🚢 Авто в дорозі", url="https://t.me/" + road[1:])],
             [
                 InlineKeyboardButton(
-                    "🚙 Готуємо до продажу",
+                    "🔧 Готуємо до продажу",
                     url="https://t.me/yourbestauto_prepare",
                     api_kwargs={"style": "primary"},
                 )
